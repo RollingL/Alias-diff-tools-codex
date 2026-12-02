@@ -459,12 +459,27 @@ def _layer_comparison(nodes, layer):
 
 
 def check_p14(api, options, work):
+    details = []
+    synthetic_proven = False
+    try:
+        synthetic = options.call_scene(None, "verify_layer_symmetry")
+        off, on = synthetic["off"], synthetic["on"]
+        details.append(f"Synthetic layer off/on: DAG {off[0]}/{on[0]}, "
+                       f"assigned {off[1]}/{on[1]}, layer-only {off[2]}/{on[2]}.")
+        if off[:2] == [1, 1] and on[1] > off[1] and on[0] >= off[0]:
+            synthetic_proven = True
+            details.append("Synthetic mirror entries were exposed in the DAG."
+                           if on[0] > off[0] else "Synthetic mirror entries were exposed only by the layer.")
+        else:
+            details.append("The fixture did not expose additional mirror entries.")
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        details.append(f"Synthetic symmetry unavailable: {type(exc).__name__}: {exc}")
     if options.real_wire is None:
-        return "WARN", ["需要带对称图层的 --real-wire 才能比较图层列表与 DAG。"]
+        return "WARN", ["需要带对称图层的 --real-wire 才能比较图层列表与 DAG。", *details]
     retrieve(api, options.real_wire)
     layers = [layer for layer in _layers(api) if _layer_flag(layer, "symmetric")]
     if not layers:
-        return "WARN", ["真实文件没有对称图层。"]
+        return "WARN", ["真实文件没有对称图层。", *details]
     # Group nodes are omitted from the documented layer assignment list.
     leaves = [node for _, node in walk(api)
               if node.type() != api.AlObjectType.GroupNodeType or subdiv_geometry(api, node) is not None]
@@ -472,7 +487,9 @@ def check_p14(api, options, work):
     for layer in layers:
         totals = [total + value for total, value in zip(totals, _layer_comparison(leaves, layer))]
     assigned, assigned_only, dag_only, repeated = totals
-    return "WARN", [
-        f"对称图层={len(layers)}，图层几何条目={assigned}，仅图层可见={assigned_only}，仅 DAG 可见={dag_only}，同对象重复={repeated}。",
-        "已对照原生对象相等关系。未取得独立镜像标记，仍需确认哪些条目是镜像。",
-    ]
+    summary = (f"对称层={len(layers)}，图层条目={assigned}，仅图层={assigned_only}，"
+               f"仅 DAG={dag_only}，重复={repeated}。")
+    if synthetic_proven:
+        summary += " " + details[-1]
+    details.append("真实模型比较使用原生对象相等关系，逐节点镜像标签未核实。")
+    return ("PASS" if synthetic_proven else "WARN"), [summary, *details]

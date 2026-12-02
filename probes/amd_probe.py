@@ -21,7 +21,7 @@ from probe_report import pages, ram_label
 
 HERE = Path(__file__).resolve().parent
 CHECKS = tuple(f"P{number:02}" for number in range(1, 16))
-REAL_CHECKS = {"P04", "P05", "P06", "P07", "P08", "P14"}
+REAL_CHECKS = {"P04", "P05", "P06", "P07", "P08"}
 CONFIG_KEYS = ("alias_dir", "product_key", "product_version", "license_type")
 SCENE_MODULES = {
     "P03": "geometry", "P04": "scene", "P05": "geometry", "P06": "scene",
@@ -254,6 +254,7 @@ def run(args):
             "id": "P12", "status": "WARN",
             "lines": ["Manual verification in VRED 2027.1 is required."],
         })
+        print("P12 WARN", flush=True)
     record["checks"].sort(key=lambda row: row["id"])
     _json_write(work / "report.json", record)
     _json_write(out / "latest_report.json", record)

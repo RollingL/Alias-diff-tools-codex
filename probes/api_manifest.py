@@ -78,7 +78,7 @@ CALLS = {
     "AlLayer.create": ((1, 1, "int"),),
     "AlLayer.next_layer": ((0, 0, "AlLayer"),),
     "AlLayer.invisible": ((0, 0, "int"),),
-    "AlLayer.symmetric": ((0, 0, "int"),),
+    "set_layer_symmetry": ((2, 2, "int"),),
     "AlLayer.get_assigned_nodes": ((0, 0, "list[AlDagNode]"),),
     "AlSurface.get_shaders": ((0, 0, "list[AlShader]"),),
     "AlSurface.assign_shader": ((1, 1, "int"),),
@@ -120,6 +120,7 @@ CALLS = {
 PROPERTIES = {
     "AlObject.name": "str",
     "AlLayer.name": "str",
+    "AlLayer.symmetric": "int",
     "AlShader.name": "str",
     "AlDagNode.diag_color": "tuple[int,int,int,int]",
     "ControlPoint.x": "float",

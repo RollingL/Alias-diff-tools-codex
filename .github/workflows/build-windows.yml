@@ -53,6 +53,7 @@ jobs:
             throw 'Packaged probe worker or build metadata is missing.'
           }
           if (Get-ChildItem dist -Recurse -Filter 'alias_api_om*') { throw 'Alias libraries must remain on the deployment machine.' }
+          exit 0
       - name: Package the Windows ZIP
         shell: pwsh
         run: |

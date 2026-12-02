@@ -5,7 +5,7 @@ import json
 import shutil
 
 from probe_runtime import require_success
-from probe_scene import store, surface_data, walk
+from probe_scene import _layer_comparison, store, surface_data, walk
 
 
 PRUNED_WIRE = "p09-pruned.wire"
@@ -373,6 +373,28 @@ def verify_color(api, work=None):
         for _, node in walk(api)
         if node.name in _COLORS
     }
+
+
+def verify_layer_symmetry(api, work=None):
+    layer = api.AlLayer()
+    require_success(api, layer.create("ProbeSymmetry"), "AlLayer.create")
+    node = _sphere(api, "ProbeSymmetrySource", 8.0)
+    require_success(api, node.set_layer(layer), "set_layer")
+
+    def counts():
+        nodes = [item for _, item in walk(api) if item.type() == api.AlObjectType.SurfaceNodeType]
+        assigned, layer_only, _, _ = _layer_comparison(nodes, layer)
+        return [len(nodes), assigned, layer_only]
+
+    off = counts()
+    if callable(layer.symmetric):
+        require_success(api, api.set_layer_symmetry([layer], True), "set_layer_symmetry")
+    else:
+        layer.symmetric = True
+    symmetric = layer.symmetric
+    if not (symmetric() if callable(symmetric) else symmetric):
+        raise ValueError("synthetic layer did not enable symmetry")
+    return {"off": off, "on": counts()}
 
 
 def check_p15(api, options, work):
