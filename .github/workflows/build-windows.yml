@@ -1,0 +1,66 @@
+name: Build Windows M0b probe
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'probe-m0b-*'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Run tests
+        run: python -m unittest discover -s tests/unit -v
+      - name: Build the offline probe
+        shell: pwsh
+        run: |
+          python -m pip install 'PyInstaller==6.22.3'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $build = @{
+            version = 'M0b'
+            commit = $env:GITHUB_SHA
+            built = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+          } | ConvertTo-Json -Compress
+          Set-Content -LiteralPath probes/build_info.json -Value $build -Encoding utf8NoBOM
+          python -m PyInstaller --noconfirm --onedir --name amd_probe --paths probes --add-data 'probes/build_info.json:.' probes/amd_probe.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Smoke test the packaged probe
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path dist/amd_probe/amd_probe.exe
+          & $exe --help
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $exe --checks P01 P02 P12 --alias-dir "$env:RUNNER_TEMP\Alias missing" --out "$env:RUNNER_TEMP\probe smoke"
+          if ($LASTEXITCODE -ne 1) { throw 'Missing-Alias smoke test should report failure.' }
+          $report = Join-Path $env:RUNNER_TEMP 'probe smoke\probe_report.txt'
+          $text = Get-Content -LiteralPath $report -Raw -Encoding utf8
+          if ($text -notmatch 'P01 FAIL' -or $text -notmatch 'P02 FAIL' -or $text -notmatch 'P12 WARN') {
+            throw 'The packaged worker did not produce the expected probe report.'
+          }
+          if ($text -match 'Probe worker exited \(' -or $text -notmatch [regex]::Escape($env:GITHUB_SHA)) {
+            throw 'Packaged probe worker or build metadata is missing.'
+          }
+          if (Get-ChildItem dist -Recurse -Filter 'alias_api_om*') { throw 'Alias libraries must remain on the deployment machine.' }
+      - name: Package the Windows ZIP
+        shell: pwsh
+        run: |
+          Copy-Item -LiteralPath probes/run_probe.bat,probes/run_probe.ps1 -Destination dist
+          Copy-Item -LiteralPath 'docs/部署机操作说明.md' -Destination 'dist/部署机操作说明.md'
+          Compress-Archive -Path dist/amd_probe,dist/run_probe.bat,dist/run_probe.ps1,'dist/部署机操作说明.md' -DestinationPath AliasModelDiff-M0b-win64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AliasModelDiff-M0b-win64
+          path: AliasModelDiff-M0b-win64.zip
+          if-no-files-found: error

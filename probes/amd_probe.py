@@ -1,0 +1,290 @@
+"""Offline Windows deployment diagnostics for Alias OpenModel."""
+
+import argparse
+import functools
+import hashlib
+import json
+import os
+import platform
+import struct
+import subprocess
+import sys
+import time
+import traceback
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+from probe_report import pages, ram_label
+
+
+HERE = Path(__file__).resolve().parent
+CHECKS = tuple(f"P{number:02}" for number in range(1, 16))
+REAL_CHECKS = {"P04", "P05", "P06", "P07", "P08", "P14"}
+CONFIG_KEYS = ("alias_dir", "product_key", "product_version", "license_type")
+SCENE_MODULES = {
+    "P03": "geometry", "P04": "scene", "P05": "geometry", "P06": "scene",
+    "P07": "scene", "P08": "scene", "P09": "writes", "P10": "writes",
+    "P11": "writes", "P13": "geometry", "P14": "scene", "P15": "writes",
+}
+
+
+def _atomic_write(path, data):
+    temp = path.with_suffix(path.suffix + "." + uuid.uuid4().hex + ".tmp")
+    temp.write_bytes(data)
+    temp.replace(path)
+
+
+def _json_write(path, value):
+    _atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def _json_read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _options(config):
+    args = SimpleNamespace(**config)
+    for key in ("real_wire", "alias_dir"):
+        value = getattr(args, key)
+        if value:
+            setattr(args, key, Path(value))
+    return args
+
+
+def _program():
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [sys.executable, str(Path(__file__).resolve())]
+
+
+def _run_job(request_dir, request, timeout):
+    request_dir.mkdir(parents=True, exist_ok=True)
+    file = request_dir / f"{uuid.uuid4().hex}.json"
+    _json_write(file, request)
+    result = file.with_suffix(".result.json")
+    env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+    with file.with_suffix(".log").open("wb") as log:
+        try:
+            proc = subprocess.run(
+                _program() + ["--_worker", str(file)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                timeout=timeout, env=env,
+            )
+        except subprocess.TimeoutExpired:
+            return {"error": f"Probe worker timed out after {timeout:.0f} s."}
+    if not result.exists():
+        code = f"0x{proc.returncode & 0xffffffff:08X}" if os.name == "nt" else str(proc.returncode)
+        return {"error": f"Probe worker exited ({code}); see the local worker log."}
+    return _json_read(result)
+
+
+def _scene_job(config, requests, deadline, path, reader, *, mode=None, work=None):
+    remaining = deadline - time.time() - 2
+    if remaining < 1:
+        raise TimeoutError("No time remaining for independent scene verification.")
+    outcome = _run_job(requests, {
+        "kind": "scene", "config": config, "requests": str(requests),
+        "wire": str(path) if path is not None else None,
+        "reader": reader, "mode": mode, "work": str(work) if work else None,
+    }, remaining)
+    if "error" in outcome:
+        raise RuntimeError(outcome["error"])
+    return outcome["value"]
+
+
+def _worker(file):
+    from probe_runtime import check_p01, check_p02, initialize, load_api
+
+    request = _json_read(file)
+    config = request["config"]
+    options = _options(config)
+    try:
+        if request["kind"] == "scene":
+            import probe_scene
+            import probe_writes
+
+            api = load_api(options)
+            initialize(api, options)
+            if request["wire"]:
+                probe_scene.retrieve(api, Path(request["wire"]))
+            reader = request["reader"]
+            work = Path(request["work"]) if request["work"] else None
+            if work:
+                work.mkdir(parents=True, exist_ok=True)
+            if reader == "signature":
+                value = probe_scene.scene_signature(api, request["mode"])
+            elif reader == "roundtrip_store":
+                value = probe_scene.roundtrip_store(api, work)
+            else:
+                if not reader.startswith("verify_"):
+                    raise ValueError(f"Unknown scene reader: {reader}")
+                value = getattr(probe_writes, reader)(api, work=work)
+            outcome = {"value": value}
+        else:
+            check = request["check"]
+            if check == "P01":
+                status, lines = check_p01(options)
+            elif check == "P02":
+                status, lines = check_p02(options)
+            else:
+                api = load_api(options)
+                initialize(api, options)
+                options.call_scene = functools.partial(
+                    _scene_job, config, Path(request["requests"]), request["deadline"],
+                )
+                options.read_scene = lambda path, mode: options.call_scene(
+                    path, "signature", mode=mode,
+                )
+                if SCENE_MODULES[check] == "geometry":
+                    import setup_geometry as checks
+                elif SCENE_MODULES[check] == "scene":
+                    import probe_scene as checks
+                else:
+                    import probe_writes as checks
+                status, lines = getattr(checks, f"check_{check.lower()}")(
+                    api, options, Path(request["work"]),
+                )
+            outcome = {"status": status, "lines": lines}
+    except Exception as exc:
+        traceback.print_exc()
+        frames = traceback.extract_tb(exc.__traceback__)[-5:]
+        outcome = {
+            "error": f"{type(exc).__name__}: {exc}",
+            "frames": [f"{Path(frame.filename).name}:{frame.lineno} {frame.name}" for frame in frames],
+        }
+    _json_write(file.with_suffix(".result.json"), outcome)
+
+
+def _check(check, config, run, timeout):
+    if check in REAL_CHECKS and not config["real_wire"]:
+        return {"id": check, "status": "WARN", "lines": ["Skipped: no real .wire supplied."]}
+    work = run / check
+    work.mkdir()
+    timeout = min(timeout, {"P01": 60, "P02": 120}.get(check, timeout))
+    try:
+        outcome = _run_job(run / "workers", {
+            "kind": "check", "check": check, "config": config, "work": str(work),
+            "requests": str(run / "workers"), "deadline": time.time() + timeout,
+        }, timeout + 3)
+    except (OSError, ValueError) as exc:
+        outcome = {"error": f"Worker output unavailable: {exc}"}
+    if "error" in outcome:
+        outcome = {"status": "FAIL", "lines": [outcome["error"], *outcome.get("frames", [])]}
+    return {"id": check, **outcome}
+
+
+def _manual_vred(run, results):
+    files = []
+    allowed = {"P09": {"p09-pruned.wire", "p09-synthetic-pruned.wire", "p09-synthetic-subtree.wire"},
+               "P15": {"p15-diagnostic-colors.wire"}}
+    for check in allowed:
+        if check in results:
+            files.extend(
+                item for item in sorted((run / check).rglob("*.wire"))
+                if item.name in allowed[check] and item.stat().st_size > 0
+            )
+    if not files:
+        return ["VRED 2027.1 (manual): no generated P09/P15 artifact available."]
+    return [
+        "VRED 2027.1 (manual; paths relative to probe_out)",
+        *(str(item.relative_to(run.parent.parent)) for item in files),
+        "Open/import: ____  Tree/transform: ____  Layers/materials: ____",
+        "Diagnostic color or unexpected change: ____",
+    ]
+
+
+def _report(out, part, record=None):
+    rendered = pages(record if record is not None else _json_read(out / "latest_report.json"))
+    if part > len(rendered):
+        raise ValueError(f"Only {len(rendered)} report part(s) are available.")
+    name = "probe_report.txt" if part == 1 else f"probe_report_part{part}.txt"
+    report = out / name
+    _atomic_write(report, rendered[part - 1])
+    print(f"Report saved: {report}", flush=True)
+
+
+def _redact(lines, real_wire):
+    if not real_wire:
+        return lines
+    # Keep deployment-only input paths out of the shareable report.
+    return [str(line).replace(str(real_wire), "<real-wire>") for line in lines]
+
+
+def run(args):
+    out = args.out.resolve()
+    if args.part is not None:
+        _report(out, args.part)
+        return 0
+
+    real_wire = args.real_wire.resolve(strict=True) if args.real_wire else None
+    if real_wire and (not real_wire.is_file() or real_wire.suffix.casefold() != ".wire"):
+        raise ValueError("--real-wire must point to an existing .wire file.")
+    config = {key: getattr(args, key) for key in CONFIG_KEYS}
+    config["alias_dir"] = str(args.alias_dir.resolve()) if args.alias_dir else None
+    config["real_wire"] = str(real_wire) if real_wire else None
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ-") + uuid.uuid4().hex[:8]
+    work = out / "runs" / run_id
+    work.mkdir(parents=True)
+    build_file = HERE / "build_info.json"
+    build = _json_read(build_file) if build_file.is_file() else {
+        "version": "M0b-dev", "commit": "local", "built": "local",
+    }
+    record = {
+        **build, "run_id": run_id,
+        "runtime": f"{platform.python_implementation()} {platform.python_version()} {struct.calcsize('P') * 8}-bit",
+        "os": platform.platform(), "ram": ram_label(),
+        "config": hashlib.sha256(json.dumps(
+            {key: config[key] for key in CONFIG_KEYS}, sort_keys=True,
+        ).encode("utf-8")).hexdigest()[:16],
+        "checks": [],
+    }
+    for check in CHECKS:
+        if check == "P12" or check not in args.checks:
+            continue
+        result = _check(check, config, work, args.timeout)
+        _json_write(work / f"{check}.json", result)
+        result["lines"] = _redact(result["lines"], real_wire)
+        record["checks"].append(result)
+        print(f"{check} {result['status']}", flush=True)
+    if "P12" in args.checks:
+        record["manual"] = _manual_vred(work, {r["id"]: r["status"] for r in record["checks"]})
+        record["checks"].append({
+            "id": "P12", "status": "WARN",
+            "lines": ["Manual verification in VRED 2027.1 is required."],
+        })
+    record["checks"].sort(key=lambda row: row["id"])
+    _json_write(work / "report.json", record)
+    _json_write(out / "latest_report.json", record)
+    _report(out, 1, record)
+    return 1 if any(row["status"] == "FAIL" for row in record["checks"]) else 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) == 2 and argv[0] == "--_worker":
+        _worker(Path(argv[1]))
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--real-wire", type=Path, help="Representative local Alias model")
+    parser.add_argument("--out", type=Path, default=Path("probe_out"))
+    parser.add_argument("--part", type=int, help="Render a report part from the last run")
+    parser.add_argument("--alias-dir", type=Path, help="Override the Alias installation directory")
+    parser.add_argument("--product-key", default="966S1")
+    parser.add_argument("--product-version")
+    parser.add_argument("--license-type")
+    parser.add_argument("--checks", nargs="+", choices=CHECKS, default=CHECKS)
+    parser.add_argument("--timeout", type=int, default=900, help="Seconds per check (default 900)")
+    args = parser.parse_args(argv)
+    if args.timeout < 1 or (args.part is not None and args.part < 1):
+        parser.error("--timeout and --part must be positive")
+    try:
+        return run(args)
+    except (OSError, ValueError) as exc:
+        print(f"Probe error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

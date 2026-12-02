@@ -39,6 +39,8 @@
 
 P08 在临时文件上重开另存结果，P09、P10、P11 和 P15 的写操作也只使用临时或新建文件。P12 在部署机上手动导入 P09 或 P15 的输出，需要 VRED 2027.1 的实测记录。
 
+探针使用的补充绑定也列入 P01 清单。P03 包含 `Vec3`、`ControlPoint` 构造及 `AlDagNode.set_translation`，P05 检查 `AlTrimBoundary.convert_to_uv_polyline` 候选，P09 包含图层与材质创建和分配，P10 在可用时以 `AlToolSurfaceFillet.load_from_history` 和 `.nodes` 尝试定位真实输入，P13 包含 `AlSubdiv.create_from_face_topology` 和 `delete_object`。 [AlDagNode][dag] · [AlLayer][layer] · [AlShader][shader] · [AlToolSurfaceFillet][fillet] · [AlSubdiv][subdiv]
+
 [reference]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=Alias_Python_Documentation_Alias_Python_Documentation_html
 [intro]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=guides-introduction
 [author]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=guides-plugin-authoring
@@ -94,3 +96,4 @@ P08 在临时文件上重开另存结果，P09、P10、P11 和 P15 的写操作�
 [cpp-id]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=GUID-76635A9F-3A66-4588-88E5-5591E80337F0
 [cpp-subdiv-node]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=GUID-BB395C76-227D-4334-AB33-37DBE8FDF5BF
 [update]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=wn-alias-python-api-2027-1
+[fillet]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=alias_api.AlToolSurfaceFillet

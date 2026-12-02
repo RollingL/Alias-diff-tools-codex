@@ -1,0 +1,21 @@
+$ErrorActionPreference = 'Stop'
+
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.OpenFileDialog
+$dialog.Title = 'Select a representative Alias .wire model'
+$dialog.Filter = 'Alias model (*.wire)|*.wire'
+$dialog.CheckFileExists = $true
+try {
+    if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { exit 0 }
+    $model = $dialog.FileName
+} finally {
+    $dialog.Dispose()
+}
+
+$exe = Join-Path $PSScriptRoot 'amd_probe\amd_probe.exe'
+$out = Join-Path $PSScriptRoot 'probe_out'
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+    throw 'amd_probe.exe is missing. Extract the complete ZIP before running the probe.'
+}
+& $exe --real-wire $model --out $out
+exit $LASTEXITCODE

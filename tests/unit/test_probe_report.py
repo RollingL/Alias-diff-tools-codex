@@ -1,0 +1,82 @@
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+
+PROBES = Path(__file__).resolve().parents[2] / "probes"
+sys.path.insert(0, str(PROBES))
+from amd_probe import _atomic_write, _manual_vred, _redact, main
+from probe_report import MAX_BYTES, MAX_LINES, pages
+
+
+def record(checks, manual=None):
+    return {
+        "run_id": "TEST", "version": "M0b-test", "commit": "local", "built": "today",
+        "config": "test", "runtime": "CPython 3.13 x64", "os": "Windows",
+        "ram": "127 GiB", "checks": checks, "manual": manual or [],
+    }
+
+
+class ProbeReportTest(unittest.TestCase):
+    def test_large_utf8_report_keeps_summaries_and_paginates_details(self):
+        checks = [
+            {"id": f"P{index:02}", "status": "WARN", "lines": ["summary"] + [
+                f"细分曲面 {index}.{detail}: " + "安装路径 " * 80
+                for detail in range(20)
+            ]}
+            for index in range(1, 16)
+        ]
+        rendered = pages(record(checks, ["VRED check"]))
+        self.assertGreater(len(rendered), 2)
+        text = rendered[0].decode("utf-8")
+        for index in range(1, 16):
+            self.assertIn(f"P{index:02} WARN", text)
+        self.assertIn("VRED check", text)
+        self.assertIn("--part 2", text)
+        for page in rendered:
+            self.assertLessEqual(len(page), MAX_BYTES)
+            self.assertLessEqual(len(page.decode("utf-8").splitlines()), MAX_LINES)
+        self.assertIn("15.19", b"\n".join(rendered).decode("utf-8"))
+
+    def test_reports_only_nonempty_vred_probe_artifacts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = Path(temporary) / "runs" / "M0b"
+            p09, p15 = run / "P09", run / "P15"
+            p09.mkdir(parents=True)
+            p15.mkdir()
+            (p09 / "p09-pruned.wire").write_bytes(b"result")
+            (p15 / "p15-diagnostic-colors.wire").touch()
+            (p15 / "other.wire").write_bytes(b"unrelated")
+            manual = _manual_vred(run, {"P09": "PASS", "P15": "WARN"})
+            self.assertIn(str(Path("runs/M0b/P09/p09-pruned.wire")), manual)
+            self.assertFalse(any("p15-diagnostic-colors.wire" in line for line in manual))
+            self.assertFalse(any("other.wire" in line for line in manual))
+
+    def test_report_replaces_output_without_changing_hardlinked_source(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "original.wire"
+            report = Path(temporary) / "probe_report.txt"
+            source.write_bytes(b"original")
+            os.link(source, report)
+            _atomic_write(report, b"summary")
+            self.assertEqual(source.read_bytes(), b"original")
+            self.assertEqual(report.read_bytes(), b"summary")
+
+    def test_skip_real_checks_without_source_and_render_report(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            self.assertEqual(main(["--out", str(out), "--checks", "P04", "P12"]), 0)
+            report = out / "probe_report.txt"
+            text = report.read_text(encoding="utf-8")
+            self.assertIn("P04 WARN | Skipped", text)
+            self.assertIn("P12 WARN", text)
+            report.unlink()
+            self.assertEqual(main(["--out", str(out), "--part", "1"]), 0)
+            self.assertEqual(report.read_text(encoding="utf-8"), text)
+
+    def test_real_path_redacted_from_report(self):
+        source = Path("private") / "test.wire"
+        self.assertEqual(_redact([f"Error on {source}"], source), ["Error on <real-wire>"])

@@ -10,3 +10,6 @@ dist/
 __pycache__/
 .pytest_cache/
 .venv/
+/probes/build_info.json
+/AliasModelDiff-M0b-win64.zip
+/amd_probe.spec

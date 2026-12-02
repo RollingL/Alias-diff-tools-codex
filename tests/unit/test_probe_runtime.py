@@ -1,0 +1,99 @@
+from enum import IntEnum
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from probes import probe_runtime as runtime
+
+
+class Status(IntEnum):
+    Success = 0
+    InvalidLicense = 10
+
+
+def options(root=None, version=None):
+    return SimpleNamespace(alias_dir=root, product_key="966S1", product_version=version)
+
+
+class ProbeRuntimeTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.module = self.root / "bin/alias_api_om.pyd"
+        self.module.parent.mkdir()
+        self.module.touch()
+        self.example = self.root / runtime.PYTHON_API_DIR / "examples/open_model.py"
+        self.example.parent.mkdir(parents=True)
+
+    def test_install_lookup_scopes_dlls_to_alias(self):
+        (self.root / "bin/Python/DLLs").mkdir(parents=True)
+        (self.root / "VRED/bin/WIN64").mkdir(parents=True)
+        self.assertEqual(runtime.find_alias_root(options(self.root)), self.root.resolve())
+        self.assertEqual(
+            [path.relative_to(self.root).as_posix() for path in runtime.dll_directories(self.root)],
+            ["bin", "bin/Python", "bin/Python/DLLs"],
+        )
+        with self.assertRaisesRegex(RuntimeError, "--alias-dir"):
+            runtime.find_alias_root(options(self.root / "missing"))
+
+    def test_reads_license_example_without_executing_it(self):
+        self.example.write_text(
+            'raise RuntimeError("Example must not run")\n'
+            'KEY = "966S1"\nVERSION: str = "2027.1.0.F"\n'
+            'alias_api_om.set_license_information(KEY, product_version=VERSION)\n',
+            encoding="utf-8",
+        )
+        calls = []
+        api = SimpleNamespace(
+            __file__=self.module,
+            AlStatusCode=Status,
+            set_license_information=lambda *arguments: calls.append(arguments),
+            initialize_universe=lambda: Status.Success,
+        )
+        self.assertIn("2027.1.0.F", runtime.initialize(api, options())[0])
+        runtime.initialize(api, options(version="2027.0.0.F"))
+        self.assertEqual(calls, [("966S1", "2027.1.0.F"), ("966S1", "2027.0.0.F")])
+
+    def test_reports_unverified_default_and_native_license_failure(self):
+        api = SimpleNamespace(
+            __file__=self.module,
+            AlStatusCode=Status,
+            set_license_information=lambda key, version: Status.Success,
+            initialize_universe=lambda: Status.InvalidLicense,
+        )
+        with patch.object(runtime, "load_api", return_value=api):
+            status, evidence = runtime.check_p02(options())
+        self.assertEqual(status, "FAIL")
+        self.assertIn(runtime.DOCUMENTED_LICENSE_VERSION, evidence[0])
+        self.assertIn("InvalidLicense", evidence[0])
+
+    def test_audit_reads_docstrings_and_stubs_for_all_overloads(self):
+        class FakeSurface:
+            def u_degree(self):
+                pass
+
+            def v_degree(self, extra) -> int:
+                pass
+
+        class FakeNode:
+            def global_transformation_matrix(self, *args, **kwargs):
+                """global_transformation_matrix(*args, **kwargs)
+
+                1. global_transformation_matrix(self: alias_api_om.AlDagNode) -> tuple[int, alias_api_om.Matrix4]
+                2. global_transformation_matrix(self: alias_api_om.AlDagNode, matrix: alias_api_om.AlTM) -> int
+                """
+
+        stub = self.root / runtime.PYTHON_API_DIR / "stubs/alias_api_om/__init__.pyi"
+        stub.parent.mkdir(parents=True)
+        stub.write_text("class AlSurface:\n    def u_degree(self) -> int: ...\n", encoding="utf-8")
+        fake = SimpleNamespace(AlSurface=FakeSurface, AlDagNode=FakeNode)
+        missing, changed, uncertain, parsed = runtime.audit_symbols(fake, self.root)
+        self.assertIn("AlSurface.u_number_of_cvs", missing)
+        self.assertTrue(any(item.startswith("AlSurface.v_degree ") for item in changed))
+        for verified in ("AlSurface.u_degree", "AlDagNode.global_transformation_matrix"):
+            self.assertNotIn(verified, uncertain)
+            self.assertFalse(any(item.startswith(f"{verified} ") for item in changed))
+        self.assertEqual(parsed, 1)
