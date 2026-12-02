@@ -67,7 +67,8 @@ class EnvironmentProbeTest(unittest.TestCase):
         (api_dir / "open_model.py").touch()
 
         _, report = self.run_probe()
-        self.assertIn(str(self.install), report)
+        self.assertIn("Alias installs [1]", report)
+        self.assertIn(self.install.name, report)
         self.assertIn("alias_api_om.pyd", report)
         self.assertIn("arch=x64 | ABI=cp312 (PE import: python312.dll)", report)
         self.assertIn("python.exe", report)

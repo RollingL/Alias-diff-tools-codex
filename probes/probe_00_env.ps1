@@ -1,10 +1,13 @@
 [CmdletBinding()]
 param(
     [string]$SearchRoot,
-    [string]$ReportPath = (Join-Path $PSScriptRoot 'probe_00_env_report.txt')
+    [string]$ReportPath
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $ReportPath) {
+    $ReportPath = Join-Path $PSScriptRoot 'probe_00_env_report.txt'
+}
 if (-not $SearchRoot) {
     $programFiles = $env:ProgramW6432
     if (-not $programFiles) { $programFiles = $env:ProgramFiles }
