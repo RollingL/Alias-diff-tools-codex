@@ -1,0 +1,12 @@
+*.[wW][iI][rR][eE]
+probe_00_env_report.txt
+probe_report*.txt
+selftest_report*.txt
+probe_out/
+build/
+dist/
+
+.DS_Store
+__pycache__/
+.pytest_cache/
+.venv/
