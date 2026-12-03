@@ -25,7 +25,7 @@ CALLS = {
     "AlDagNode.global_transformation_matrix": ((0, 0, "tuple[int,Matrix4]"), (1, 1, "int")),
     "AlDagNode.get_surface_orientation": ((0, 0, "tuple[int,int]"),),
     "AlTM.get_tm": ((0, 0, "tuple[int,Matrix4]"),),
-    "Matrix4.to_list": ((0, 0, "list"),),
+    "Matrix4.to_list": ((0, 0, "list[list[float]]"),),
     "AlSurfaceNode.surface": ((0, 0, "AlSurface"),),
     "AlSurfaceNode.create": ((1, 1, "int"),),
     "AlSurface.u_degree": ((0, 0, "int"),),
@@ -62,6 +62,11 @@ CALLS = {
     "AlSurface.get_curves_on_surface": ((0, 0, "list[AlCurveOnSurface]"),),
     "AlSurface.untrim": ((0, 1, "int"),),
     "AlCurveOnSurface.number_of_control_points": ((0, 0, "int"),),
+    "AlCurveOnSurface.in_trim": ((0, 0, "int"),),
+    "AlCurveOnSurface.degree": ((0, 0, "int"),),
+    "AlCurveOnSurface.number_of_knots": ((0, 0, "int"),),
+    "AlCurveOnSurface.real_number_of_knots": ((0, 0, "int"),),
+    "AlCurveOnSurface.knot_value": ((1, 1, "float"),),
     "AlCurveOnSurface.control_point": ((1, 1, "tuple[int,CurveOnSurfaceControlPoint]"),),
     "AlCurveOnSurface.next_curve_on_surface": ((0, 0, "AlCurveOnSurface"),),
     "AlShellNode.shell": ((0, 0, "AlShell"),),
@@ -77,7 +82,6 @@ CALLS = {
     "first_layer": ((0, 0, "AlLayer"),),
     "AlLayer.create": ((1, 1, "int"),),
     "AlLayer.next_layer": ((0, 0, "AlLayer"),),
-    "AlLayer.invisible": ((0, 0, "int"),),
     "set_layer_symmetry": ((2, 2, "int"),),
     "AlLayer.get_assigned_nodes": ((0, 0, "list[AlDagNode]"),),
     "AlSurface.get_shaders": ((0, 0, "list[AlShader]"),),
@@ -120,6 +124,7 @@ CALLS = {
 PROPERTIES = {
     "AlObject.name": "str",
     "AlLayer.name": "str",
+    "AlLayer.invisible": "int",
     "AlLayer.symmetric": "int",
     "AlShader.name": "str",
     "AlDagNode.diag_color": "tuple[int,int,int,int]",
@@ -159,6 +164,7 @@ ENUMS = (
 # C++ reference names are translated to their expected Python spellings for lookup.
 # The candidates can be absent in OpenModel without implying a broken install.
 CANDIDATES = (
+    "AlSurface.get_cv",
     "AlSurface.eval",
     "AlSurface.area",
     "AlSurface.cvs_world_position",

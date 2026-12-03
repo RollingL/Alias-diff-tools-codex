@@ -12,6 +12,8 @@ PRUNED_WIRE = "p09-pruned.wire"
 SYNTHETIC_PRUNED_WIRE = "p09-synthetic-pruned.wire"
 COLOR_WIRE = "p15-diagnostic-colors.wire"
 _COLORS = {"ProbeGreen": (28, 181, 95, 255), "ProbeOrange": (238, 119, 22, 255)}
+_P11_REFERENCE = "p11-reference.wire"
+_P11_PATHS = (("space", "probe path"), ("Chinese", "路径探针"))
 
 
 def _vector(api, x, y, z):
@@ -339,29 +341,56 @@ def verify_p11(api, work=None):
     return sorted(node.name for _, node in walk(api) if node.name == "ProbePath")
 
 
-def check_p11(api, options, work):
+def verify_write_p11(api, work=None):
     _sphere(api, "ProbePath", 0.0)
-    base = work / "p11-reference.wire"
-    _store_file(api, base)
-    signature = options.call_scene(base, "verify_p11")
-    if signature != ["ProbePath"]:
-        return "FAIL", ["Reference file did not preserve the synthetic model."]
+    failures = {}
+    destinations = [("English", _P11_REFERENCE)]
+    destinations.extend((label, f"{name}-store.wire") for label, name in _P11_PATHS)
+    for label, filename in destinations:
+        try:
+            _store_file(api, work / filename)
+        except Exception as exc:
+            failures[label] = f"{type(exc).__name__}: {exc}"
+    return failures
+
+
+def check_p11(api, options, work):
+    failures = options.call_scene(None, "verify_write_p11", work=work)
+    base = work / _P11_REFERENCE
     outcomes = []
-    for label, base_name in (("space", "probe path"), ("Chinese", "路径探针")):
+
+    def verify_saved(path, label):
+        signature = options.call_scene(path, "verify_p11")
+        matched = signature == ["ProbePath"]
+        detail = "verified" if matched else "synthetic model was missing after reload"
+        outcomes.append(("PASS" if matched else "FAIL", f"{label}: {detail}."))
+
+    if "English" in failures:
+        outcomes.append(("FAIL", f"English store: {failures['English']}"))
+        outcomes.append(("WARN", "Retrieve probes need the English reference file."))
+    else:
+        try:
+            verify_saved(base, "English store and retrieve")
+        except Exception as exc:
+            outcomes.append(("FAIL", f"English retrieve: {type(exc).__name__}: {exc}"))
+
+    for label, base_name in _P11_PATHS:
         for operation in ("retrieve", "store"):
+            if operation == "retrieve" and "English" in failures:
+                continue
+            if operation == "store" and label in failures:
+                outcomes.append(("FAIL", f"{label} store: {failures[label]}"))
+                continue
             output = work / f"{base_name}-{operation}.wire"
             try:
                 if operation == "store":
-                    _store_file(api, output)
                     # Isolate storing to this path from retrieving from this path.
                     verify_path = work / f"verify-store-{label}.wire"
                     shutil.copyfile(output, verify_path)
                 else:
                     shutil.copyfile(base, output)
                     verify_path = output
-                matched = options.call_scene(verify_path, "verify_p11") == signature
-                detail = "verified" if matched else "synthetic model was missing after reload"
-                outcomes.append(("PASS" if matched else "FAIL", f"{label} {operation}: {detail}."))
+                verify_saved(verify_path, f"{label} {operation}")
             except Exception as exc:
                 outcomes.append(("FAIL", f"{label} {operation}: {type(exc).__name__}: {exc}"))
     return _combined(outcomes)
@@ -397,16 +426,20 @@ def verify_layer_symmetry(api, work=None):
     return {"off": off, "on": counts()}
 
 
-def check_p15(api, options, work):
+def verify_write_color(api, work=None):
     for x, (name, color) in enumerate(_COLORS.items()):
         node = _sphere(api, name, 5.0 * x)
         node.diag_color = color
     expected = verify_color(api)
     if {name: entry[0] for name, entry in expected.items()} != {name: list(color) for name, color in _COLORS.items()}:
-        return "FAIL", ["Diagnostic colors did not read back in the live synthetic scene."]
-    output = work / COLOR_WIRE
-    _store_file(api, output)
-    actual = options.call_scene(output, "verify_color")
+        raise ValueError("Diagnostic colors did not read back in the live synthetic scene.")
+    _store_file(api, work / COLOR_WIRE)
+    return expected
+
+
+def check_p15(api, options, work):
+    expected = options.call_scene(None, "verify_write_color", work=work)
+    actual = options.call_scene(work / COLOR_WIRE, "verify_color")
     if actual != expected:
         return "FAIL", ["Reload changed diagnostic colors, layer membership or shader assignments."]
     return "PASS", ["Two diagnostic colors survived store and reload with the original layers and shader assignments."]

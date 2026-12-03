@@ -25,6 +25,10 @@ PYTHON_API_DIR = Path("ODS/Common/python_api")
 _dll_handles = []
 
 
+class LicenseRejected(RuntimeError):
+    """OpenModel reported a failed license checkout during initialization."""
+
+
 def find_alias_root(options):
     if options.alias_dir is not None:
         root = Path(options.alias_dir).resolve()
@@ -161,9 +165,12 @@ def initialize(api, options):
         if result is not None:
             require_success(api, result, "set_license_information")
         status = api.initialize_universe()
-        require_success(api, status, "initialize_universe")
     except (AttributeError, TypeError, RuntimeError, ValueError) as exc:
         raise RuntimeError(f"{details}。{exc}") from exc
+    if status == api.AlStatusCode.InvalidLicense:
+        raise LicenseRejected(f"{details}。initialize_universe 返回 InvalidLicense ({status!r})")
+    if status != api.AlStatusCode.Success:
+        raise RuntimeError(f"{details}。initialize_universe 返回 {status!r}")
     return [details, f"initialize_universe 返回 {status!r}"]
 
 
@@ -177,7 +184,20 @@ def check_p02(options):
 def _annotation(expression):
     if expression is None:
         return ""
-    value = expression.value if isinstance(expression, ast.Constant) and isinstance(expression.value, str) else ast.unparse(expression)
+    if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
+        try:
+            expression = ast.parse(expression.value, mode="eval").body
+        except SyntaxError:
+            return expression.value
+
+    class UnwrapAnnotated(ast.NodeTransformer):
+        def visit_Subscript(self, node):
+            node = self.generic_visit(node)
+            if ast.unparse(node.value) in {"Annotated", "typing.Annotated"} and isinstance(node.slice, ast.Tuple):
+                return node.slice.elts[0]
+            return node
+
+    value = ast.unparse(UnwrapAnnotated().visit(expression))
     return re.sub(r"(?:typing\.|collections\.abc\.|alias_api(?:_om)?\.|builtins\.|\s+)", "", value)
 
 
@@ -323,6 +343,35 @@ def audit_symbols(api, root):
     return missing, changed, unverified, parsed
 
 
+def _trim_inventory(api):
+    """Capture the actual binding names rather than infer from OpenAlias docs."""
+    groups = []
+    for name in ("AlSurface", "AlTrimRegion", "AlTrimBoundary", "AlTrimCurve", "AlCurveOnSurface"):
+        try:
+            owner = getattr(api, name)
+        except AttributeError:
+            groups.append(f"{name}=missing")
+            continue
+        names = [member for member in dir(owner) if (
+            not member.startswith("_")
+            and any(word in member.lower() for word in ("trim", "boundary", "region", "uv"))
+        )]
+        if names:
+            groups.append(f"{name}={','.join(names[:8])}")
+    return "运行时裁剪绑定 " + " | ".join(groups)
+
+
+def _sdk_inventory(root):
+    include = root / "ODS/Common/include"
+    openmodel = root / "ODS/OpenModel"
+    headers = [name for name in ("AlSurface.h", "AlTrimRegion.h", "AlTrimBoundary.h", "AlTrimCurve.h")
+               if (include / name).is_file()]
+    libraries = sorted({path.name for path in openmodel.rglob("*.lib")})
+    return (f"C++ SDK headers={','.join(headers) or 'none'}; "
+            f"ODS/OpenModel/examples={'present' if (openmodel / 'examples').is_dir() else 'missing'}; "
+            f"import libraries={','.join(libraries[:5]) or 'none'} ({len(libraries)})")
+
+
 def check_p01(options):
     evidence = [f"运行时 {platform.python_implementation()} {platform.python_version()} {struct.calcsize('P') * 8} 位"]
     try:
@@ -337,6 +386,24 @@ def check_p01(options):
     missing = sorted(missing, key=lambda name: (name not in REQUIRED, name in CANDIDATES, name))
     checked = len(CALLS) + len(PROPERTIES) + len(ENUMS) + len(CANDIDATES)
     evidence.append(f"检查 {checked} 个符号，缺失 {len(missing)}，签名差异 {len(changed)}，签名未确认 {len(unverified)}，存根 {parsed} 份")
+    capability_symbols = (
+        ("indexed CV", "AlSurface.get_cv"),
+        ("trim regions", "AlSurface.first_trim_region"),
+        ("trim UV outline", "AlTrimBoundary.convert_to_uv_polyline"),
+        ("persistent ID query", "AlDagNode.has_persistent_id"),
+        ("history", "has_history"),
+    )
+    evidence.append("关键接口 " + "，".join(
+        f"{label}={'缺失' if symbol in missing else '存在'}" for label, symbol in capability_symbols
+    ))
+    evidence.append(_trim_inventory(api))
+    try:
+        invalid_license = api.AlStatusCode.InvalidLicense
+    except AttributeError:
+        pass
+    else:
+        evidence.append(f"运行时状态 InvalidLicense={getattr(invalid_license, 'value', invalid_license)}")
+    evidence.append(_sdk_inventory(root))
     if missing:
         evidence.append("缺失 " + "、".join(missing[:8]))
     if changed:

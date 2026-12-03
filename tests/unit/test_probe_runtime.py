@@ -69,6 +69,14 @@ class ProbeRuntimeTest(unittest.TestCase):
         self.assertEqual(status, "FAIL")
         self.assertIn(runtime.DOCUMENTED_LICENSE_VERSION, evidence[0])
         self.assertIn("InvalidLicense", evidence[0])
+        with self.assertRaises(runtime.LicenseRejected):
+            runtime.initialize(api, options())
+
+    def test_annotation_unwraps_fixed_size_sequence_metadata(self):
+        import ast
+
+        annotation = "typing.Annotated[list[typing.Annotated[list[float], 'FixedSize(4)']], 'FixedSize(4)']"
+        self.assertEqual(runtime._annotation(ast.parse(annotation, mode="eval").body), "list[list[float]]")
 
     def test_audit_reads_docstrings_and_stubs_for_all_overloads(self):
         class FakeSurface:

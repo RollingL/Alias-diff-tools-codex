@@ -39,6 +39,8 @@
 
 P08 在临时文件上重开另存结果，P09、P10、P11 和 P15 的写操作也只使用临时或新建文件。P12 在部署机上手动导入 P09 或 P15 的输出，需要 VRED 2027.1 的实测记录。
 
+M0b-r2 用 `AlSurface.get_cv_pos` 独立核对迭代顺序恢复出的控制点网格，并检查 `AlSurface.get_cv` 候选。Python 文档提到 `first_trim_region()`，实际使用需核对 OpenModel 运行时。COS 的 `in_trim()` 只表示曲线是否参与裁剪，无法给出其区域、边界归属或顺序。C++ 路径已记录文档接口，P01 会盘点部署机 SDK 头文件、示例和库。 [AlSurface][surface] · [AlCurveOnSurface][cos] · [C++ AlTrimRegion][cpp-region] · [Alias SDK 目录][sdk]
+
 探针使用的补充绑定也列入 P01 清单。P03 包含 `Vec3`、`ControlPoint` 构造及 `AlDagNode.set_translation`，P05 检查 `AlTrimBoundary.convert_to_uv_polyline` 候选，P09 包含图层与材质创建和分配，P10 在可用时以 `AlToolSurfaceFillet.load_from_history` 和 `.nodes` 尝试定位真实输入，P13 包含 `AlSubdiv.create_from_face_topology` 和 `delete_object`，P14 在合成图层上测试 `AlLayer.symmetric` 属性。 [AlDagNode][dag] · [AlLayer][layer] · [AlShader][shader] · [AlToolSurfaceFillet][fillet] · [AlSubdiv][subdiv]
 
 [reference]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=Alias_Python_Documentation_Alias_Python_Documentation_html
@@ -97,3 +99,4 @@ P08 在临时文件上重开另存结果，P09、P10、P11 和 P15 的写操作�
 [cpp-subdiv-node]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=GUID-BB395C76-227D-4334-AB33-37DBE8FDF5BF
 [update]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=wn-alias-python-api-2027-1
 [fillet]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=alias_api.AlToolSurfaceFillet
+[sdk]: https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=GUID-D30582F6-3797-4A81-BCE9-8B7532537B5A

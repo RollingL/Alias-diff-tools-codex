@@ -15,6 +15,8 @@ MM_PER_CM = 10.0  # Internal geometry units documented by AlUnits.
 SPHERE_CENTER = (2.0, -1.0, 4.0)
 RADIUS = 5.0
 POSITION_EPSILON = 1e-9
+TRIM_SAMPLE_FRACTIONS = (0.067, 0.173, 0.281, 0.389, 0.499, 0.601, 0.719, 0.827, 0.933)
+TRIM_BINDINGS = {"first_trim_region", "next_region", "first_boundary", "next_boundary", "convert_to_uv_polyline"}
 
 
 @dataclass
@@ -25,6 +27,8 @@ class SurfaceData:
     multiplicities: tuple
     real_knots: tuple
     raw_knots: tuple
+    cv_access: str = ""
+    cv_index_issue: str = ""
 
     def axes(self):
         return tuple(tuple(axis_options(
@@ -68,31 +72,143 @@ def read_cv(api, cv, *, world=False):
     return values
 
 
-def read_surface(api, surface):
+@dataclass(frozen=True)
+class CvSample:
+    local: tuple
+    world: tuple | None
+    multiples: tuple
+    index: tuple | None
+
+
+class CvGridError(ValueError):
+    """The exposed CV accessors did not establish a complete weighted grid."""
+
+
+def _read_samples(api, cvs, count, *, world, report_index=False):
+    samples = []
+    for cv in islice(cvs, count + 1):
+        if cv is None:
+            raise CvGridError("CV accessor returned an empty slot")
+        index = None
+        if report_index:
+            try:
+                index = (cv.u_index(), cv.v_index())
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                pass
+        samples.append(CvSample(
+            read_cv(api, cv),
+            read_cv(api, cv, world=True) if world else None,
+            (cv.multiplicity_in_u(), cv.multiplicity_in_v()),
+            index,
+        ))
+    if len(samples) != count:
+        raise CvGridError(f"CV count {len(samples)}/{count}")
+    return samples
+
+
+def _by_reported_indices(samples, u_count, v_count):
+    grid = [None] * len(samples)
+    for sample in samples:
+        if sample.index is None:
+            raise CvGridError("index unavailable")
+        u, v = sample.index
+        if not isinstance(u, int) or not isinstance(v, int):
+            raise CvGridError("index unavailable")
+        if not (0 <= u < u_count and 0 <= v < v_count):
+            raise CvGridError("index out of range")
+        offset = u * v_count + v
+        if grid[offset] is not None:
+            raise CvGridError("duplicate index")
+        grid[offset] = sample
+    return grid
+
+
+def _coordinate_modes(surface, indexed_cvs):
+    modes = {"XYZ", "homogeneous"}
+    for u, v, raw in indexed_cvs:
+        indexed = xyz(surface.get_cv_pos(u, v))
+        if not all(map(isfinite, indexed)):
+            return set()
+        if dist(raw[:3], indexed) * MM_PER_CM >= POSITION_EPSILON:
+            modes.discard("XYZ")
+        if dist(tuple(value / raw[3] for value in raw[:3]), indexed) * MM_PER_CM >= POSITION_EPSILON:
+            modes.discard("homogeneous")
+        if not modes:
+            break
+    return modes
+
+
+def _corroborate_slots(surface, samples, v_count):
+    return bool(_coordinate_modes(surface, (
+        (*divmod(i, v_count), sample.local) for i, sample in enumerate(samples)
+    )))
+
+
+def _read_grid(api, surface, u_count, v_count, *, world):
+    """Resolve weights and multiplicities without treating unusable CV indices as coordinates."""
+    count = u_count * v_count
+    failed_checks = []
+    try:
+        samples = _read_samples(api, surface.iter_cvs_v(), count, world=world, report_index=True)
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        issue = f"V-iterator {exc}" if isinstance(exc, CvGridError) else f"V-iterator {type(exc).__name__}"
+    else:
+        try:
+            return _by_reported_indices(samples, u_count, v_count), "reported indices", ""
+        except CvGridError as exc:
+            issue = str(exc)
+        try:
+            # Autodesk documents an outer-U, inner-V order for iter_cvs_v().
+            if _corroborate_slots(surface, samples, v_count):
+                return samples, "V-fast + indexed XYZ", issue
+            failed_checks.append("V-fast XYZ mismatch")
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            failed_checks.append(f"V-fast XYZ {type(exc).__name__}")
+
+    alternatives = []
+    if callable(getattr(surface, "get_cv", None)):
+        alternatives.append(("get_cv + indexed XYZ", (
+            surface.get_cv(u, v) for u in range(u_count) for v in range(v_count)
+        )))
+    if callable(getattr(surface, "iter_cvs_u", None)):
+        alternatives.append(("U-fast + indexed XYZ", None))
+    for method, source in alternatives:
+        try:
+            samples = _read_samples(
+                api, source if source is not None else surface.iter_cvs_u(), count, world=world,
+            )
+            if source is None:
+                samples = [samples[v * u_count + u] for u in range(u_count) for v in range(v_count)]
+            if _corroborate_slots(surface, samples, v_count):
+                return samples, method, issue
+            failed_checks.append(f"{method} mismatch")
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            failed_checks.append(f"{method} {type(exc).__name__}")
+    raise CvGridError(", ".join((issue, *failed_checks)))
+
+
+def read_surface(api, surface, *, world=False):
     u_count, v_count = surface.u_number_of_cvs(), surface.v_number_of_cvs()
     if u_count < 1 or v_count < 1:
-        raise ValueError("invalid surface CV counts")
-    points = [[None] * v_count for _ in range(u_count)]
-    u_multiples, v_multiples = [None] * u_count, [None] * v_count
-    for cv in surface.iter_cvs_v():
-        u, v = cv.u_index(), cv.v_index()
-        if not (0 <= u < u_count and 0 <= v < v_count) or points[u][v] is not None:
-            raise ValueError("CV iterator returned a duplicate or invalid index")
-        points[u][v] = read_cv(api, cv)
-        for offset, values, getter in ((u, u_multiples, cv.multiplicity_in_u),
-                                       (v, v_multiples, cv.multiplicity_in_v)):
-            if values[offset] is None:
-                values[offset] = getter()
-
-    if any(cv is None for row in points for cv in row):
-        raise ValueError("CV iterator did not cover the declared grid")
+        raise CvGridError("invalid surface CV counts")
+    samples, access, issue = _read_grid(api, surface, u_count, v_count, world=world)
+    u_multiples = tuple(samples[u * v_count].multiples[0] for u in range(u_count))
+    v_multiples = tuple(samples[v].multiples[1] for v in range(v_count))
+    if any(value not in (1, 2, 3) for value in (*u_multiples, *v_multiples)):
+        raise CvGridError("invalid CV multiplicity")
+    if any(samples[u * v_count + v].multiples != (u_multiples[u], v_multiples[v])
+           for u in range(u_count) for v in range(v_count)):
+        raise CvGridError("inconsistent CV multiplicity across rows or columns")
+    points = tuple(sample.world if world else sample.local for sample in samples)
     return SurfaceData(
-        tuple(map(tuple, points)),
+        tuple(points[start:start + v_count] for start in range(0, len(points), v_count)),
         (surface.u_degree(), surface.v_degree()),
         (surface.u_form().name, surface.v_form().name),
-        (tuple(u_multiples), tuple(v_multiples)),
+        (u_multiples, v_multiples),
         (tuple(surface.real_u_knot_vector()), tuple(surface.real_v_knot_vector())),
         (tuple(surface.u_knot_vector()), tuple(surface.v_knot_vector())),
+        access,
+        issue,
     )
 
 
@@ -164,15 +280,16 @@ def try_conventions(api, surface, data, shape):
     return outcomes
 
 
-def translation_check(api, surface, node, homogeneous):
+def translation_check(api, surface, node, data, homogeneous):
     delta = (2.0, -3.0, 4.0)
     require_success(api, node.set_translation(make_point(api.Vec3, *delta)), "set synthetic translation")
+    world = read_surface(api, surface, world=True)
     error = 0.0
-    for cv in surface.iter_cvs_v():
-        local, world = read_cv(api, cv), read_cv(api, cv, world=True)
-        weight = local[3]
-        expected = [local[i] + delta[i] * (weight if homogeneous else 1.0) for i in range(3)]
-        error = max(error, dist(world[:3], expected) * MM_PER_CM, abs(world[3] - weight))
+    for local_row, world_row in zip(data.points, world.points, strict=True):
+        for local, actual in zip(local_row, world_row, strict=True):
+            weight = local[3]
+            expected = [local[i] + delta[i] * (weight if homogeneous else 1.0) for i in range(3)]
+            error = max(error, dist(actual[:3], expected) * MM_PER_CM, abs(actual[3] - weight))
     return error
 
 
@@ -203,6 +320,8 @@ def check_p03(api, options, work):
             fit_count = len(corroborated or valid)
             weight = "XYZw" if homogeneous else "XYZ+w"
             summary.append(f"{shape} {error:.2g}mm ΔK={delta} {weight} ({fit_count} fits)")
+            if data.cv_index_issue:
+                details.append(f"{shape}: CV {data.cv_index_issue}; recovered through {data.cv_access}.")
             eval_text = f"; eval={eval_error:.3g} mm" if eval_error is not None else ""
             details.append(f"{shape}: {'/'.join(data.forms)}; real Δknots={delta}; analytical={error:.3g} mm; "
                            f"fits={fit_count}/{len(outcomes)}{eval_text}")
@@ -212,7 +331,7 @@ def check_p03(api, options, work):
             warned |= fit_count != 1 or (eval_error is not None and eval_error >= POSITION_EPSILON)
             if valid:
                 try:
-                    translation_error = translation_check(api, surface, node, homogeneous)
+                    translation_error = translation_check(api, surface, node, data, homogeneous)
                     details.append(f"{shape}: local-to-world CV translation err={translation_error:.3g} mm")
                     warned |= translation_error >= POSITION_EPSILON
                 except Exception as exc:
@@ -314,18 +433,21 @@ def trim_contains(position, regions, epsilon):
     return accepted
 
 
-def compare_trim(api, surface, data, trimmed):
+def _parameter_axes(data):
     u_axes, v_axes = data.axes()
     if not u_axes or not v_axes:
         raise ValueError("could not establish surface parameter domain")
     if any(len({axis.domain for axis in axes}) > 1 for axes in (u_axes, v_axes)):
         raise ValueError("ambiguous surface parameter domain")
-    axes = u_axes[0], v_axes[0]
+    return u_axes[0], v_axes[0]
+
+
+def compare_trim(api, surface, data, trimmed):
+    axes = _parameter_axes(data)
     regions = trim_regions(api, surface) if trimmed else []
     epsilon = 1e-6 * max(axis.domain[1] - axis.domain[0] for axis in axes)
     compared = disagree = near_boundary = active = 0
-    fractions = (0.067, 0.173, 0.281, 0.389, 0.499, 0.601, 0.719, 0.827, 0.933)
-    for _, _, u, v in sample_parameters(axes, fractions):
+    for _, _, u, v in sample_parameters(axes, TRIM_SAMPLE_FRACTIONS):
         expected = trim_contains((u, v), regions, epsilon) if regions else True
         if expected is None:
             near_boundary += 1
@@ -337,21 +459,34 @@ def compare_trim(api, surface, data, trimmed):
     return compared, disagree, near_boundary, active
 
 
+def _record_trim_observations(surface, data, counts, reasons):
+    """Collect native occupancy and COS inventory when trim-loop comparison is unavailable."""
+    try:
+        curves = len(surface.get_curves_on_surface())
+        counts["cos_inventory"] += 1
+        counts["cos_entries"] += curves
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        reasons[f"COS inventory {type(exc).__name__}"] += 1
+    try:
+        axes = _parameter_axes(data)
+        points = [bool(surface.is_point_active(u, v)) for _, _, u, v
+                  in sample_parameters(axes, TRIM_SAMPLE_FRACTIONS)]
+        active = sum(points)
+        counts["occupancy_surfaces"] += 1
+        counts["occupancy_active"] += active
+        counts["occupancy_inactive"] += len(points) - active
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        reasons[f"UV occupancy {type(exc).__name__}"] += 1
+
+
 def compare_cv_access(api, surface, first_read):
     second_read = read_surface(api, surface)
     if first_read != second_read:
         return False, False
     u_count, v_count = map(len, first_read.multiplicities)
-    indices = {(0, 0), (u_count // 2, v_count // 2), (u_count - 1, v_count - 1)}
-    modes = {"XYZ", "homogeneous"}
-    for u, v in indices:
-        raw = first_read.points[u][v]
-        indexed = xyz(surface.get_cv_pos(u, v))
-        if dist(raw[:3], indexed) * MM_PER_CM >= POSITION_EPSILON:
-            modes.discard("XYZ")
-        if dist(tuple(value / raw[3] for value in raw[:3]), indexed) * MM_PER_CM >= POSITION_EPSILON:
-            modes.discard("homogeneous")
-    return True, bool(modes)
+    indices = {(0, 0), (0, v_count - 1), (u_count - 1, 0), (u_count - 1, v_count - 1),
+               (u_count // 2, v_count // 2)}
+    return True, bool(_coordinate_modes(surface, ((u, v, first_read.points[u][v]) for u, v in indices)))
 
 
 def check_p05(api, options, work):
@@ -364,16 +499,30 @@ def check_p05(api, options, work):
 
     counts = Counter()
     reasons = Counter()
+    cv_access = Counter()
+    cv_issues = Counter()
+    missing_trim_bindings = Counter()
     for surface in sample:
         try:
             first_read = read_surface(api, surface)
             counts["cv_read"] += 1
-            stable, corroborated = compare_cv_access(api, surface, first_read)
-            counts["cv_stable"] += stable
-            counts["cv_corroborated"] += corroborated
+            cv_access[first_read.cv_access] += 1
+            if first_read.cv_index_issue:
+                cv_issues[first_read.cv_index_issue] += 1
+        except CvGridError as exc:
+            reasons[f"CV grid: {exc}"] += 1
+            continue
         except Exception as exc:
             reasons[f"CV {type(exc).__name__}"] += 1
             continue
+        try:
+            stable, corroborated = compare_cv_access(api, surface, first_read)
+            counts["cv_stable"] += stable
+            counts["cv_unstable"] += not stable
+            counts["cv_corroborated"] += corroborated
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            reasons[f"CV corroboration {type(exc).__name__}"] += 1
+        trimmed = False
         try:
             trimmed = bool(surface.trimmed())
             counts["trimmed_seen"] += trimmed
@@ -386,9 +535,15 @@ def check_p05(api, options, work):
             counts["near_boundary"] += near_boundary
         except Exception as exc:
             reasons[f"trim {type(exc).__name__}"] += 1
+            if trimmed:
+                missing = exc.name if isinstance(exc, AttributeError) else None
+                if missing in TRIM_BINDINGS:
+                    missing_trim_bindings[missing] += 1
+                _record_trim_observations(surface, first_read, counts, reasons)
 
     details = [
         f"NURBS {len(sample)}/{total}; repeatable CVs {counts['cv_stable']}; "
+        f"recovered index grids {sum(cv_issues.values())}; "
         f"trimmed UV {counts['trimmed_samples']} samples, {counts['trimmed_mismatches']} mismatches.",
         f"CV reading: {counts['cv_read']} valid, {counts['cv_stable']} repeatable, "
         f"{counts['cv_corroborated']} corroborated by indexed CV reads.",
@@ -398,15 +553,24 @@ def check_p05(api, options, work):
         f"Untrimmed: {counts['untrimmed_surfaces']} surfaces, {counts['untrimmed_samples']} UV samples, "
         f"{counts['untrimmed_mismatches']} mismatches; {counts['near_boundary']} near-boundary points excluded.",
     ]
+    details.append("CV access: " + ", ".join(f"{key}={value}" for key, value in sorted(cv_access.items())))
+    if cv_issues:
+        details.append("Recovered CV index issues: " + ", ".join(
+            f"{key}={value}" for key, value in sorted(cv_issues.items())
+        ))
     if reasons:
         details.append("Unverified: " + ", ".join(f"{key}={value}" for key, value in sorted(reasons.items())))
     if counts["trimmed_surfaces"] < counts["trimmed_seen"]:
-        details.append("Trim validation needs complete first_trim_region/UV-boundary binding; "
-                       "curves-on-surface alone do not identify active boundary topology.")
+        if missing_trim_bindings:
+            details.append("Trim binding missing: " + ", ".join(
+                f"{key}={value}" for key, value in sorted(missing_trim_bindings.items())
+            ))
+        details.append(f"Native UV occupancy only: {counts['occupancy_surfaces']} surfaces, "
+                       f"active={counts['occupancy_active']}, inactive={counts['occupancy_inactive']}; "
+                       f"COS inventory={counts['cos_inventory']} surfaces/{counts['cos_entries']} entries.")
     if not counts["trimmed_seen"]:
         details.append("No trimmed surface had comparable evidence in the sample.")
-    if (counts["trimmed_mismatches"] or counts["untrimmed_mismatches"]
-            or counts["cv_stable"] < counts["cv_read"] and not reasons):
+    if counts["trimmed_mismatches"] or counts["untrimmed_mismatches"] or counts["cv_unstable"]:
         return "FAIL", details
     if (reasons or counts["cv_corroborated"] != len(sample) or not counts["trimmed_samples"]
             or counts["trimmed_samples"] == counts["trimmed_active"]):

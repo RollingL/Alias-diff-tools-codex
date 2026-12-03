@@ -22,6 +22,7 @@ from probe_report import pages, ram_label
 HERE = Path(__file__).resolve().parent
 CHECKS = tuple(f"P{number:02}" for number in range(1, 16))
 REAL_CHECKS = {"P04", "P05", "P06", "P07", "P08"}
+COORDINATOR_CHECKS = {"P07", "P08", "P09", "P10", "P11", "P14", "P15"}
 CONFIG_KEYS = ("alias_dir", "product_key", "product_version", "license_type")
 SCENE_MODULES = {
     "P03": "geometry", "P04": "scene", "P05": "geometry", "P06": "scene",
@@ -81,21 +82,27 @@ def _run_job(request_dir, request, timeout):
 
 
 def _scene_job(config, requests, deadline, path, reader, *, mode=None, work=None):
-    remaining = deadline - time.time() - 2
-    if remaining < 1:
-        raise TimeoutError("No time remaining for independent scene verification.")
-    outcome = _run_job(requests, {
+    job = {
         "kind": "scene", "config": config, "requests": str(requests),
         "wire": str(path) if path is not None else None,
         "reader": reader, "mode": mode, "work": str(work) if work else None,
-    }, remaining)
+    }
+    for attempt in range(2):
+        remaining = deadline - time.time() - 2
+        if remaining < 1:
+            raise TimeoutError("No time remaining for independent scene verification.")
+        outcome = _run_job(requests, job, remaining)
+        if not outcome.get("license_rejected") or attempt:
+            break
+        # The preceding scene worker may have just relinquished its license.
+        time.sleep(1)
     if "error" in outcome:
         raise RuntimeError(outcome["error"])
     return outcome["value"]
 
 
 def _worker(file):
-    from probe_runtime import check_p01, check_p02, initialize, load_api
+    from probe_runtime import LicenseRejected, check_p01, check_p02, initialize, load_api
 
     request = _json_read(file)
     config = request["config"]
@@ -117,6 +124,8 @@ def _worker(file):
                 value = probe_scene.scene_signature(api, request["mode"])
             elif reader == "roundtrip_store":
                 value = probe_scene.roundtrip_store(api, work)
+            elif reader == "symmetry_signature":
+                value = probe_scene.symmetry_signature(api)
             else:
                 if not reader.startswith("verify_"):
                     raise ValueError(f"Unknown scene reader: {reader}")
@@ -129,14 +138,18 @@ def _worker(file):
             elif check == "P02":
                 status, lines = check_p02(options)
             else:
-                api = load_api(options)
-                initialize(api, options)
-                options.call_scene = functools.partial(
-                    _scene_job, config, Path(request["requests"]), request["deadline"],
-                )
-                options.read_scene = lambda path, mode: options.call_scene(
-                    path, "signature", mode=mode,
-                )
+                api = None
+                if check in COORDINATOR_CHECKS:
+                    # Windows OpenModel may allow only one licensed process at a time.
+                    options.call_scene = functools.partial(
+                        _scene_job, config, Path(request["requests"]), request["deadline"],
+                    )
+                    options.read_scene = lambda path, mode: options.call_scene(
+                        path, "signature", mode=mode,
+                    )
+                else:
+                    api = load_api(options)
+                    initialize(api, options)
                 if SCENE_MODULES[check] == "geometry":
                     import setup_geometry as checks
                 elif SCENE_MODULES[check] == "scene":
@@ -154,6 +167,8 @@ def _worker(file):
             "error": f"{type(exc).__name__}: {exc}",
             "frames": [f"{Path(frame.filename).name}:{frame.lineno} {frame.name}" for frame in frames],
         }
+        if isinstance(exc, LicenseRejected):
+            outcome["license_rejected"] = True
     _json_write(file.with_suffix(".result.json"), outcome)
 
 
@@ -182,14 +197,16 @@ def _manual_vred(run, results):
     for check in allowed:
         if check in results:
             files.extend(
-                item for item in sorted((run / check).rglob("*.wire"))
+                (check, item) for item in sorted((run / check).rglob("*.wire"))
                 if item.name in allowed[check] and item.stat().st_size > 0
             )
     if not files:
         return ["VRED 2027.1 (manual): no generated P09/P15 artifact available."]
     return [
         "VRED 2027.1 (manual; paths relative to probe_out)",
-        *(str(item.relative_to(run.parent.parent)) for item in files),
+        *(f"{item.relative_to(run.parent.parent)}"
+          + (f" [{check} {results[check]}]" if results[check] != "PASS" else "")
+          for check, item in files),
         "Open/import: ____  Tree/transform: ____  Layers/materials: ____",
         "Diagnostic color or unexpected change: ____",
     ]

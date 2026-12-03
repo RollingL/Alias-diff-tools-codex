@@ -153,7 +153,8 @@ def check_p04(api, options, work):
         details.insert(1, f"对称图层={symmetric}。")
     except (AttributeError, TypeError):
         gaps["symmetric_layers_binding"] += 1
-    details.insert(1, f"已确认含构建历史={history}，已有持久 ID={persistent}。")
+    pid_label = str(persistent) if not any(key.startswith("persistent_id_") for key in gaps) else "无法完整统计"
+    details.insert(1, f"已确认含构建历史={history}，已有持久 ID={pid_label}。")
     if gaps:
         details.insert(2, f"统计未覆盖：{_counter_text(gaps)}。")
     return ("WARN" if gaps or not kinds else "PASS"), details
@@ -458,6 +459,20 @@ def _layer_comparison(nodes, layer):
     return len(assigned), assigned_only, dag_only, repeated
 
 
+def symmetry_signature(api):
+    layers = [layer for layer in _layers(api) if _layer_flag(layer, "symmetric")]
+    if not layers:
+        return [0, 0, 0, 0, 0]
+    leaves = [
+        node for _, node in walk(api)
+        if node.type() != api.AlObjectType.GroupNodeType or subdiv_geometry(api, node) is not None
+    ]
+    totals = [0, 0, 0, 0]
+    for layer in layers:
+        totals = [total + value for total, value in zip(totals, _layer_comparison(leaves, layer))]
+    return [len(layers), *totals]
+
+
 def check_p14(api, options, work):
     details = []
     synthetic_proven = False
@@ -476,18 +491,15 @@ def check_p14(api, options, work):
         details.append(f"Synthetic symmetry unavailable: {type(exc).__name__}: {exc}")
     if options.real_wire is None:
         return "WARN", ["需要带对称图层的 --real-wire 才能比较图层列表与 DAG。", *details]
-    retrieve(api, options.real_wire)
-    layers = [layer for layer in _layers(api) if _layer_flag(layer, "symmetric")]
+    try:
+        layers, assigned, assigned_only, dag_only, repeated = options.call_scene(
+            options.real_wire, "symmetry_signature",
+        )
+    except RuntimeError as exc:
+        return "FAIL", [f"Real symmetry check did not complete: {exc}", *details]
     if not layers:
         return "WARN", ["真实文件没有对称图层。", *details]
-    # Group nodes are omitted from the documented layer assignment list.
-    leaves = [node for _, node in walk(api)
-              if node.type() != api.AlObjectType.GroupNodeType or subdiv_geometry(api, node) is not None]
-    totals = [0, 0, 0, 0]
-    for layer in layers:
-        totals = [total + value for total, value in zip(totals, _layer_comparison(leaves, layer))]
-    assigned, assigned_only, dag_only, repeated = totals
-    summary = (f"对称层={len(layers)}，图层条目={assigned}，仅图层={assigned_only}，"
+    summary = (f"对称层={layers}，图层条目={assigned}，仅图层={assigned_only}，"
                f"仅 DAG={dag_only}，重复={repeated}。")
     if synthetic_proven:
         summary += " " + details[-1]
