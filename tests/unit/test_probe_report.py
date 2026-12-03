@@ -6,7 +6,7 @@ import unittest
 
 PROBES = Path(__file__).resolve().parents[2] / "probes"
 sys.path.insert(0, str(PROBES))
-from amd_probe import _atomic_write, _manual_vred, _redact, main
+from amd_probe import _atomic_write, _json_write, _manual_vred, _redact, _stage_wire, main
 from probe_report import MAX_BYTES, MAX_LINES, pages
 
 
@@ -46,10 +46,15 @@ class ProbeReportTest(unittest.TestCase):
             p09.mkdir(parents=True)
             p15.mkdir()
             (p09 / "p09-pruned.wire").write_bytes(b"result")
+            (p09 / "p09-real-subtree.wire").write_bytes(b"result")
+            _json_write(p09 / "p09-artifacts.json", {
+                "p09-pruned.wire": "FAIL", "p09-real-subtree.wire": "PASS",
+            })
             (p15 / "p15-diagnostic-colors.wire").touch()
             (p15 / "other.wire").write_bytes(b"unrelated")
-            manual = _manual_vred(run, {"P09": "PASS", "P15": "WARN"})
-            self.assertIn(str(Path("runs/M0b/P09/p09-pruned.wire")), manual)
+            manual = _manual_vred(run, {"P09": "FAIL", "P15": "WARN"})
+            self.assertIn(str(Path("runs/M0b/P09/p09-real-subtree.wire")), manual)
+            self.assertFalse(any("p09-pruned.wire" in line for line in manual))
             self.assertFalse(any("p15-diagnostic-colors.wire" in line for line in manual))
             self.assertFalse(any("other.wire" in line for line in manual))
 
@@ -80,3 +85,19 @@ class ProbeReportTest(unittest.TestCase):
     def test_real_path_redacted_from_report(self):
         source = Path("private") / "test.wire"
         self.assertEqual(_redact([f"Error on {source}"], source), ["Error on <real-wire>"])
+
+    def test_unicode_model_is_staged_and_cleaned_after_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary).resolve()
+            if not str(work).isascii():
+                self.skipTest("ASCII temporary directory is needed for this test")
+            source = work / "模型.wire"
+            source.write_bytes(b"original")
+            with self.assertRaisesRegex(RuntimeError, "native failure"):
+                with _stage_wire(source, work) as staged:
+                    self.assertTrue(str(staged).isascii())
+                    self.assertEqual(staged.read_bytes(), b"original")
+                    staged.write_bytes(b"changed")
+                    raise RuntimeError("native failure")
+            self.assertFalse(staged.exists())
+            self.assertEqual(source.read_bytes(), b"original")

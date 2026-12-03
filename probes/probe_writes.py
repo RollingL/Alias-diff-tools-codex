@@ -2,14 +2,20 @@
 
 import hashlib
 import json
+import os
 import shutil
+from collections import Counter
 
 from probe_runtime import require_success
-from probe_scene import _layer_comparison, store, surface_data, walk
+from probe_scene import _layer_comparison, _type_label, store, subdiv_geometry, surface_data, walk
+from setup_geometry import read_surface
 
 
 PRUNED_WIRE = "p09-pruned.wire"
 SYNTHETIC_PRUNED_WIRE = "p09-synthetic-pruned.wire"
+SYNTHETIC_SUBTREE_WIRE = "p09-synthetic-subtree.wire"
+REAL_SUBTREE_WIRE = "p09-real-subtree.wire"
+P09_ARTIFACTS = "p09-artifacts.json"
 COLOR_WIRE = "p15-diagnostic-colors.wire"
 _COLORS = {"ProbeGreen": (28, 181, 95, 255), "ProbeOrange": (238, 119, 22, 255)}
 _P11_REFERENCE = "p11-reference.wire"
@@ -102,38 +108,98 @@ def _shader_names(api, node, surface):
     return sorted(names)
 
 
-def _snapshot(api, omitted=()):
-    digests = {label: hashlib.sha256() for label in ("tree", "transforms", "layers", "shaders", "geometry")}
-    counts = {label: 0 for label in digests}
-    errors = {label: 0 for label in digests}
-    omitted = set(omitted)
-    surface_attempts = 0
+def _digest(data):
+    return hashlib.sha256(json.dumps(
+        data, ensure_ascii=True, sort_keys=True, allow_nan=False, separators=(",", ":"),
+    ).encode("ascii")).digest()
 
-    def record(label, index, value):
-        try:
-            encoded = json.dumps([index, value()], ensure_ascii=True, sort_keys=True).encode("ascii")
-        except Exception:
-            errors[label] += 1
-            return
-        digests[label].update(encoded + b"\n")
-        counts[label] += 1
+
+def _sequence_digest(records):
+    digest = hashlib.sha256()
+    for value in records:
+        digest.update(value)
+    return digest.hexdigest()
+
+
+def _cv_sample(api, node):
+    surface = _surface(api, node)
+    data = read_surface(api, surface, world=True)
+    trimmed = bool(surface.trimmed())
+    return [data.points, data.degrees, data.forms, data.multiplicities, data.real_knots, trimmed], trimmed
+
+
+def _snapshot(api, omitted=(), included=None):
+    # Keys index the traversal under test. Names and kind identify the content across traversals.
+    paths = {(): ()}
+    tree = []
+    identity_counts = Counter()
+    kinds = Counter()
+    fields = {name: [] for name in ("transforms", "layers", "shaders", "attributes")}
+    errors = Counter()
+    surface_keys = {}
+    omitted = set(omitted)
 
     for key, node in walk(api):
-        if key in omitted:
+        path = paths[key[:-1]] + (node.name,)
+        paths[key] = path
+        if key in omitted or included is not None and key not in included:
             continue
-        index = counts["tree"]
-        encoded = json.dumps([len(key), node.name, node.type().name], ensure_ascii=True).encode("ascii")
-        digests["tree"].update(encoded + b"\n")
-        counts["tree"] += 1
-        record("transforms", index, lambda: _transforms(api, node))
-        record("layers", index, lambda: _layer_name(node))
-        record("shaders", index, lambda: _shader_names(api, node, _surface(api, node)))
-        if surface_attempts < 8 and node.type() == api.AlObjectType.SurfaceNodeType:
-            surface_attempts += 1
-            record("geometry", index, lambda: surface_data(api, _surface(api, node), world=True))
+        kind = node.type()
+        label = "SubdivNode" if subdiv_geometry(api, node, kind) is not None else _type_label(kind)
+        identity = _digest([path, label])
+        tree.append(identity)
+        identity_counts[identity] += 1
+        kinds[label] += 1
+        if kind == api.AlObjectType.SurfaceNodeType:
+            surface_keys[identity] = key
+
+        values = []
+        for field, reader in (
+            ("transforms", lambda: _transforms(api, node)),
+            ("layers", lambda: _layer_name(node)),
+            ("shaders", lambda: _shader_names(api, node, _surface(api, node))),
+        ):
+            try:
+                value = _digest(reader())
+            except Exception:
+                errors[field] += 1
+            else:
+                values.append(value)
+                fields[field].append(identity + value)
+        if len(values) == 3:
+            fields["attributes"].append(identity + b"".join(values))
+        else:
+            errors["attributes"] += 1
+
+    # Pick by path and kind, so reversing the DAG cannot change the CV sample.
+    wanted = sorted(identity for identity in surface_keys if identity_counts[identity] == 1)[:8]
+    sample_keys = {surface_keys[identity]: identity.hex() for identity in wanted}
+    samples = {}
+    trimmed_samples = 0
+    if sample_keys:
+        for key, node in walk(api):
+            identity = sample_keys.get(key)
+            if identity is None:
+                continue
+            try:
+                data, trimmed = _cv_sample(api, node)
+                samples[identity] = _digest(data).hex()
+                trimmed_samples += trimmed
+            except Exception:
+                errors["sampled CVs"] += 1
+            if len(samples) + errors["sampled CVs"] == len(sample_keys):
+                break
     return {
-        label: [digests[label].hexdigest(), counts[label], errors[label]]
-        for label in digests
+        "total": len(tree),
+        "kinds": dict(sorted(kinds.items())),
+        "duplicate_paths": sum(count > 1 for count in identity_counts.values()),
+        "ordered_tree": _sequence_digest(tree),
+        "tree": _sequence_digest(sorted(tree)),
+        "fields": {name: _sequence_digest(sorted(values)) for name, values in fields.items()},
+        "sample_targets": len(wanted),
+        "cv_samples": samples,
+        "trimmed_samples": trimmed_samples,
+        "errors": dict(errors),
     }
 
 
@@ -141,8 +207,13 @@ def verify_pruned_scene(api, work=None):
     return _snapshot(api)
 
 
-def _store_file(api, output):
-    store(api, output)
+def _store_file(api, output, node=None):
+    if node is None:
+        store(api, output)
+    else:
+        if os.path.lexists(output):
+            raise FileExistsError("probe store destination must be new")
+        require_success(api, api.store(str(output), node), "store(file, node)")
     if not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError("store did not create the requested .wire file")
 
@@ -151,8 +222,15 @@ def _prune(api, removals, output):
     expected = _snapshot(api, (key for key, _ in removals))
     for _, node in reversed(removals):
         require_success(api, node.delete_object(), "delete_object")
-    _store_file(api, output)
-    return {"expected": expected, "deleted": len(removals)}
+    memory = _snapshot(api)
+    result = {"expected": expected, "memory": memory, "deleted": len(removals)}
+    try:
+        _store_file(api, output)
+    except Exception as exc:
+        result["store_error"] = f"{type(exc).__name__}: {exc}"
+    else:
+        result["stored"] = _snapshot(api)
+    return result
 
 
 def verify_prune_real(api, work=None):
@@ -177,57 +255,144 @@ def verify_prune_synthetic(api, work=None):
 
 
 def verify_store_synthetic_subtree(api, work=None):
-    keep, discard = _prune_fixture(api)
-    expected = _snapshot(api, (key for key, node in walk(api) if node == discard))
-    output = work / "p09-synthetic-subtree.wire"
-    require_success(api, api.store(str(output), keep), "store(file, node)")
-    return {"expected": expected, "deleted": 1}
+    keep, _ = _prune_fixture(api)
+    key = next(key for key, node in walk(api) if node == keep)
+    return _store_leaf(api, key, keep, work / SYNTHETIC_SUBTREE_WIRE)
 
 
-def _compare_pruned(options, work, name, result):
-    if not result["deleted"]:
-        return "WARN", "No history-free NURBS surface was available to remove."
-    recorded = result["expected"]
-    reloaded = options.call_scene(work / name, "verify_pruned_scene")
-    changed = [field for field in recorded if recorded[field] != reloaded[field]]
-    read_errors = [field for field, (_, _, errors) in recorded.items() if errors]
-    measured = f"removed={result['deleted']}; retained={recorded['tree'][1]}; sampled NURBS={recorded['geometry'][1]}"
+def _store_leaf(api, key, node, output):
+    included = {key[:depth] for depth in range(1, len(key) + 1)}
+    expected = _snapshot(api, included=included)
+    result = {"expected": expected}
+    try:
+        _store_file(api, output, node)
+    except Exception as exc:
+        result["store_error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
+def verify_store_real_subtree(api, work=None):
+    root_leaf = None
+    for key, node in walk(api):
+        surface = _surface(api, node)
+        if surface is None or surface.is_construction_history_resulting_surface():
+            continue
+        if len(key) > 1:
+            return _store_leaf(api, key, node, work / REAL_SUBTREE_WIRE)
+        if root_leaf is None:
+            root_leaf = (key, node)
+    if root_leaf is not None:
+        return _store_leaf(api, *root_leaf, work / REAL_SUBTREE_WIRE)
+    return {"skip": "No history-free NURBS leaf was available for the real subtree store."}
+
+
+def _phase(before, after):
+    tree_changed = before["tree"] != after["tree"]
+    changed = ["tree paths/kinds"] if tree_changed else []
+    gaps = set(before["errors"]) | set(after["errors"])
+    if not tree_changed:
+        fields = [field for field in before["fields"] if field not in gaps
+                  and before["fields"][field] != after["fields"][field]]
+        if "attributes" in fields and len(fields) > 1:
+            fields.remove("attributes")
+        changed.extend(fields)
+    old_samples, new_samples = before["cv_samples"], after["cv_samples"]
+    shared = old_samples.keys() & new_samples.keys()
+    if any(old_samples[key] != new_samples[key] for key in shared):
+        changed.append("sampled world CVs")
+    measured = f"nodes {before['total']}/{after['total']}, CVs {len(shared)}/{before['sample_targets']}"
     if changed:
-        return "FAIL", f"{measured}; changed after reload: {', '.join(changed)}."
-    if read_errors or not recorded["geometry"][1]:
-        missing = ", ".join(read_errors or ["geometry"])
-        return "WARN", f"{measured}; reload matched available fields; incomplete: {missing}."
-    return "PASS", f"{measured}; structure, transforms, layers, shader assignments and sampled NURBS match."
+        outcome = "changed " + ", ".join(changed)
+        if tree_changed:
+            kind_changes = [
+                f"{name} {before['kinds'].get(name, 0)}/{after['kinds'].get(name, 0)}"
+                for name in sorted(before["kinds"].keys() | after["kinds"].keys())
+                if before["kinds"].get(name, 0) != after["kinds"].get(name, 0)
+            ]
+            if kind_changes:
+                outcome += f" ({', '.join(kind_changes)})"
+        return "FAIL", f"{measured}, {outcome}"
+
+    if not shared or len(shared) != before["sample_targets"] or len(shared) != after["sample_targets"]:
+        gaps.add("sampled CV coverage")
+    if before["duplicate_paths"] or after["duplicate_paths"]:
+        gaps.add(f"duplicate paths {before['duplicate_paths']}/{after['duplicate_paths']}")
+    if before["trimmed_samples"] or after["trimmed_samples"]:
+        gaps.add("sampled trim loops unverified")
+    reordered = before["ordered_tree"] != after["ordered_tree"]
+    detail = f"{measured}, traversal reordered" if reordered else f"{measured}, checked records match"
+    if gaps:
+        detail += ", incomplete " + ", ".join(sorted(gaps))
+    return ("WARN" if reordered or gaps else "PASS"), detail
+
+
+def _compare_pruned(options, work, name, result, artifacts):
+    if "skip" in result:
+        return "WARN", [result["skip"]]
+    if result.get("deleted") == 0:
+        return "WARN", ["No history-free NURBS surface was available to remove."]
+    previous = result["expected"]
+    measured = f"removed={result['deleted']}" if "deleted" in result else "single leaf + ancestors"
+    outcomes = []
+    details = [measured]
+    for phase, label in (("memory", "after delete"), ("stored", "after store")):
+        if phase in result:
+            current = result[phase]
+            status, detail = _phase(previous, current)
+            outcomes.append(status)
+            details.append(f"{label} {status}: {detail}")
+            previous = current
+    if "store_error" in result:
+        details.append("store failed: " + result["store_error"])
+        return "FAIL", details
+    try:
+        reloaded = options.call_scene(work / name, "verify_pruned_scene")
+    except Exception as exc:
+        artifacts[name] = "FAIL"
+        details.append(f"reload failed: {type(exc).__name__}: {exc}")
+        return "FAIL", details
+
+    status, detail = _phase(previous, reloaded)
+    outcomes.append(status)
+    details.append(f"reload {status}: {detail}")
+    artifacts[name] = max(outcomes, key=("PASS", "WARN", "FAIL").index)
+    return artifacts[name], details
 
 
 def check_p09(api, options, work):
     outcomes = []
-    cases = [("synthetic", None, "verify_prune_synthetic", SYNTHETIC_PRUNED_WIRE)]
-    if options.real_wire is not None:
-        cases.append(("real copy", options.real_wire, "verify_prune_real", PRUNED_WIRE))
-    for label, source, reader, name in cases:
+    artifacts = {}
+
+    def run_case(label, source, reader, name):
         source_copy = work / "p09-input-copy.wire" if source is not None else None
         try:
             if source_copy is not None:
                 shutil.copyfile(source, source_copy)
             result = options.call_scene(source_copy, reader, work=work)
-            status, detail = _compare_pruned(options, work, name, result)
+            status, detail = _compare_pruned(options, work, name, result, artifacts)
         except Exception as exc:
-            status, detail = "FAIL", f"{type(exc).__name__}: {exc}"
+            status, detail = "FAIL", [f"{type(exc).__name__}: {exc}"]
         finally:
             if source_copy is not None:
                 source_copy.unlink(missing_ok=True)
-        outcomes.append((status, f"{label}: {detail}"))
+        outcomes.append((label, status, detail))
+        return status
+
+    synthetic = run_case("synthetic", None, "verify_prune_synthetic", SYNTHETIC_PRUNED_WIRE)
     if options.real_wire is None:
-        outcomes.append(("WARN", "Real-file pruning awaits --real-wire."))
-    if any(status == "FAIL" for status, _ in outcomes):
-        try:
-            result = options.call_scene(None, "verify_store_synthetic_subtree", work=work)
-            status, detail = _compare_pruned(options, work, "p09-synthetic-subtree.wire", result)
-        except Exception as exc:
-            status, detail = "FAIL", f"{type(exc).__name__}: {exc}"
-        outcomes.append((status, f"Subtree-store fallback (synthetic): {detail}"))
-    return _combined(outcomes)
+        outcomes.append(("real copy", "WARN", ["Real-file pruning awaits --real-wire."]))
+    else:
+        real = run_case("real copy", options.real_wire, "verify_prune_real", PRUNED_WIRE)
+        if real != "PASS":
+            run_case("real subtree fallback", options.real_wire, "verify_store_real_subtree", REAL_SUBTREE_WIRE)
+    if synthetic != "PASS":
+        run_case("synthetic subtree fallback", None, "verify_store_synthetic_subtree", SYNTHETIC_SUBTREE_WIRE)
+    (work / P09_ARTIFACTS).write_text(json.dumps(artifacts, indent=2) + "\n", encoding="utf-8")
+    status = max((status for _, status, _ in outcomes), key=("PASS", "WARN", "FAIL").index)
+    summary = " | ".join(f"{label} {status}" for label, status, _ in outcomes)
+    priority = sorted(outcomes, key=lambda item: not item[0].startswith("real"))
+    details = [f"{label}: {line}" for label, _, lines in priority for line in lines]
+    return status, [summary, *details]
 
 
 def _combined(outcomes):

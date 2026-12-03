@@ -6,14 +6,17 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import struct
 import subprocess
 import sys
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from probe_report import pages, ram_label
@@ -22,6 +25,7 @@ from probe_report import pages, ram_label
 HERE = Path(__file__).resolve().parent
 CHECKS = tuple(f"P{number:02}" for number in range(1, 16))
 REAL_CHECKS = {"P04", "P05", "P06", "P07", "P08"}
+SOURCE_CHECKS = REAL_CHECKS | {"P09", "P10", "P13", "P14"}
 COORDINATOR_CHECKS = {"P07", "P08", "P09", "P10", "P11", "P14", "P15"}
 CONFIG_KEYS = ("alias_dir", "product_key", "product_version", "license_type")
 SCENE_MODULES = {
@@ -192,21 +196,28 @@ def _check(check, config, run, timeout):
 
 def _manual_vred(run, results):
     files = []
-    allowed = {"P09": {"p09-pruned.wire", "p09-synthetic-pruned.wire", "p09-synthetic-subtree.wire"},
-               "P15": {"p15-diagnostic-colors.wire"}}
-    for check in allowed:
-        if check in results:
-            files.extend(
-                (check, item) for item in sorted((run / check).rglob("*.wire"))
-                if item.name in allowed[check] and item.stat().st_size > 0
-            )
+    p09 = run / "P09"
+    try:
+        outcomes = _json_read(p09 / "p09-artifacts.json") if "P09" in results else {}
+    except (OSError, ValueError):
+        outcomes = {}
+    if isinstance(outcomes, dict):
+        for name in ("p09-pruned.wire", "p09-real-subtree.wire", "p09-synthetic-pruned.wire",
+                     "p09-synthetic-subtree.wire"):
+            artifact = p09 / name
+            status = outcomes.get(name)
+            if status in ("PASS", "WARN") and artifact.is_file() and artifact.stat().st_size:
+                files.append((artifact, status))
+    color = run / "P15" / "p15-diagnostic-colors.wire"
+    if results.get("P15") == "PASS" and color.is_file() and color.stat().st_size:
+        files.append((color, "PASS"))
     if not files:
-        return ["VRED 2027.1 (manual): no generated P09/P15 artifact available."]
+        return ["VRED 2027.1 (manual): no P09/P15 artifact passed or partially passed OpenModel checks."]
     return [
-        "VRED 2027.1 (manual; paths relative to probe_out)",
+        "VRED 2027.1 (manual; paths relative to probe_out; record each file)",
         *(f"{item.relative_to(run.parent.parent)}"
-          + (f" [{check} {results[check]}]" if results[check] != "PASS" else "")
-          for check, item in files),
+          + (" [OpenModel verification partial]" if status == "WARN" else "")
+          for item, status in files),
         "Open/import: ____  Tree/transform: ____  Layers/materials: ____",
         "Diagnostic color or unexpected change: ____",
     ]
@@ -227,6 +238,19 @@ def _redact(lines, real_wire):
         return lines
     # Keep deployment-only input paths out of the shareable report.
     return [str(line).replace(str(real_wire), "<real-wire>") for line in lines]
+
+
+@contextmanager
+def _stage_wire(source, work):
+    if source is None or str(source).isascii():
+        yield source
+        return
+    if not str(work.resolve()).isascii():
+        raise ValueError("OpenModel needs an ASCII staging path. Set --out to a directory with an ASCII path.")
+    with TemporaryDirectory(prefix="input-", dir=work) as temporary:
+        staged = Path(temporary) / "source.wire"
+        shutil.copyfile(source, staged)
+        yield staged
 
 
 def run(args):
@@ -257,14 +281,19 @@ def run(args):
         ).encode("utf-8")).hexdigest()[:16],
         "checks": [],
     }
-    for check in CHECKS:
-        if check == "P12" or check not in args.checks:
-            continue
-        result = _check(check, config, work, args.timeout)
-        _json_write(work / f"{check}.json", result)
-        result["lines"] = _redact(result["lines"], real_wire)
-        record["checks"].append(result)
-        print(f"{check} {result['status']}", flush=True)
+    source = real_wire if SOURCE_CHECKS.intersection(args.checks) else None
+    with _stage_wire(source, work) as native_source:
+        config["real_wire"] = str(native_source) if native_source is not None else None
+        if native_source is not None and native_source != real_wire:
+            record["input_note"] = "Input: copied to a temporary ASCII path for OpenModel."
+        for check in CHECKS:
+            if check == "P12" or check not in args.checks:
+                continue
+            result = _check(check, config, work, args.timeout)
+            _json_write(work / f"{check}.json", result)
+            result["lines"] = _redact(_redact(result["lines"], native_source), real_wire)
+            record["checks"].append(result)
+            print(f"{check} {result['status']}", flush=True)
     if "P12" in args.checks:
         record["manual"] = _manual_vred(work, {r["id"]: r["status"] for r in record["checks"]})
         record["checks"].append({

@@ -401,7 +401,7 @@ def check_p07(api, options, work):
     first = options.read_scene(options.real_wire, "keys")
     second = options.read_scene(options.real_wire, "keys")
     lines = [f"两次独立加载：节点={first['node_count']}/{second['node_count']}，"
-             f"NodeKey 序列 SHA-256 \x7bfirst['keys_sha256'][:12]\x7d/\x7bsecond['keys_sha256'][:12]\x7d。",
+             f"NodeKey 序列 SHA-256 {first['keys_sha256'][:12]}/{second['keys_sha256'][:12]}。",
              f"NodeKey、类型、名称的序列 SHA-256={first['keys_sha256']}/{second['keys_sha256']}。"]
     if first != second:
         return "FAIL", lines + ["两次记录的遍历序列不同。"]

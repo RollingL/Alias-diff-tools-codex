@@ -37,6 +37,7 @@ class ProbeProcessTest(unittest.TestCase):
         ):
             outcome = self.run_check("P07")
         self.assertEqual(outcome["status"], "PASS")
+        self.assertIn("111111111111/111111111111", outcome["lines"][0])
         load.assert_not_called()
         self.assertEqual(
             [(call.args[1]["kind"], call.args[1]["reader"], call.args[1]["mode"]) for call in jobs.call_args_list],

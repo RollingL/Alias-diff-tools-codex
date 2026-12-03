@@ -39,6 +39,29 @@ class ProbeRuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "--alias-dir"):
             runtime.find_alias_root(options(self.root / "missing"))
 
+    def test_sdk_inventory_uses_install_lib_and_sanitized_linker_basenames(self):
+        include = self.root / "ODS/Common/include"
+        include.mkdir(parents=True)
+        (include / "AlTrimRegion.h").touch()
+        lib = self.root / "lib"
+        lib.mkdir()
+        (lib / "libalias_api.lib").touch()
+        (self.module.parent / "libapi_image.lib").touch()
+        (self.module.parent / "libalias_api.dll").touch()
+        examples = self.root / "ODS/OpenModel/examples/example"
+        examples.mkdir(parents=True)
+        (examples / "example.vcxproj").write_text(
+            r"<AdditionalDependencies>C:\vendor-only\libapi_memory.lib;other.lib</AdditionalDependencies>",
+            encoding="utf-8",
+        )
+        headers, projects = runtime._sdk_inventory(self.root)
+        self.assertIn("headers=1/4", headers)
+        self.assertIn("documented .lib 1/3", headers)
+        self.assertIn("found in bin=libapi_image.lib", headers)
+        self.assertIn("API DLL markers=libalias_api.dll", projects)
+        self.assertIn("sample .lib=libapi_memory.lib,other.lib", projects)
+        self.assertNotIn("vendor-only", projects)
+
     def test_reads_license_example_without_executing_it(self):
         self.example.write_text(
             'raise RuntimeError("Example must not run")\n'

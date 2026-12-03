@@ -4,6 +4,7 @@ import ast
 from collections import defaultdict
 import importlib.util
 import inspect
+from itertools import islice
 import os
 from pathlib import Path
 import platform
@@ -22,6 +23,11 @@ MODULE_NAME = "alias_api_om"
 ALIAS_INSTALL_NAME = "AliasAutoStudio2027.1"
 DOCUMENTED_LICENSE_VERSION = "2027.0.0.F"
 PYTHON_API_DIR = Path("ODS/Common/python_api")
+# Alias 2027 documents these link-time names under the install root's lib folder.
+OPENMODEL_IMPORT_LIBS = ("libalias_api.lib", "libapi_memory.lib", "libapi_image.lib")
+_SDK_LIBRARY_TOKEN = re.compile(r"(?<![\w.-])[a-z0-9_-][a-z0-9_.-]*\.lib(?![\w.-])", re.IGNORECASE)
+_SDK_PROJECT_LIMIT = 8
+_SDK_SAMPLE_BYTES = 128 * 1024
 _dll_handles = []
 
 
@@ -361,15 +367,107 @@ def _trim_inventory(api):
     return "运行时裁剪绑定 " + " | ".join(groups)
 
 
+def _library_listing(directory):
+    try:
+        return "present", {
+            path.name.casefold()
+            for path in directory.iterdir()
+            if path.suffix.casefold() in {".lib", ".dll"} and path.is_file()
+        }
+    except FileNotFoundError:
+        return "missing", set()
+    except OSError:
+        return "unreadable", set()
+
+
+def _project_library_hints(examples):
+    """Read a bounded sample of build descriptions, retaining only .lib basenames."""
+    try:
+        children = list(islice(examples.iterdir(), 65))
+    except FileNotFoundError:
+        return "missing", set()
+    except OSError:
+        return "unreadable", set()
+    limited = len(children) > 64
+    projects = list(children[:64])
+    for directory in children[:64]:
+        if directory.is_symlink() or directory.is_junction() or not directory.is_dir():
+            continue
+        try:
+            nested = list(islice(directory.iterdir(), 65))
+        except OSError:
+            limited = True
+            continue
+        limited |= len(nested) > 64
+        projects.extend(nested[:64])
+    projects = [
+        path for path in projects
+        if (
+            path.name.casefold() in {"makefile", "cmakelists.txt"}
+            or path.suffix.casefold() in {".mak", ".vcxproj"}
+        )
+        and not path.is_symlink()
+        and path.is_file()
+    ]
+    projects.sort(key=lambda path: (
+        path.parent != examples,
+        path.name.casefold() != "makefile",
+        path.name.casefold(),
+        path.parent.name.casefold(),
+    ))
+    hints = set()
+    processed = 0
+    for path in projects[:_SDK_PROJECT_LIMIT]:
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(_SDK_SAMPLE_BYTES + 1)
+        except OSError:
+            limited = True
+            continue
+        limited |= len(data) > _SDK_SAMPLE_BYTES
+        data = data[:_SDK_SAMPLE_BYTES]
+        encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        text = data.decode(encoding, errors="replace")
+        hints.update(match.group(0).casefold() for match in _SDK_LIBRARY_TOKEN.finditer(text))
+        processed += 1
+    scope = " (bounded)" if limited or len(projects) > _SDK_PROJECT_LIMIT else ""
+    return f"read {processed}/{len(projects)}{scope}", hints
+
+
+def _api_library_marker(name):
+    return ("alias" in name or "openmodel" in name or name.startswith("libapi_"))
+
+
 def _sdk_inventory(root):
     include = root / "ODS/Common/include"
-    openmodel = root / "ODS/OpenModel"
     headers = [name for name in ("AlSurface.h", "AlTrimRegion.h", "AlTrimBoundary.h", "AlTrimCurve.h")
                if (include / name).is_file()]
-    libraries = sorted({path.name for path in openmodel.rglob("*.lib")})
-    return (f"C++ SDK headers={','.join(headers) or 'none'}; "
-            f"ODS/OpenModel/examples={'present' if (openmodel / 'examples').is_dir() else 'missing'}; "
-            f"import libraries={','.join(libraries[:5]) or 'none'} ({len(libraries)})")
+    lib_status, lib_names = _library_listing(root / "lib")
+    bin_status, bin_names = _library_listing(root / "bin")
+    missing = [name for name in OPENMODEL_IMPORT_LIBS if name not in lib_names]
+    found_in_bin = [name for name in missing if name in bin_names]
+    bin_dlls = sorted(
+        (name for name in bin_names if name.endswith(".dll") and _api_library_marker(name)),
+        key=lambda name: (f"{Path(name).stem}.lib" not in OPENMODEL_IMPORT_LIBS, name),
+    )
+    project_status, hints = _project_library_hints(root / "ODS/OpenModel/examples")
+    hint_names = sorted(hints, key=lambda name: (
+        name not in OPENMODEL_IMPORT_LIBS, not _api_library_marker(name), name,
+    ))
+    return [
+        f"C++ SDK headers={len(headers)}/4 | lib={lib_status} | documented .lib "
+        f"{len(OPENMODEL_IMPORT_LIBS) - len(missing)}/3 in lib | absent from lib={','.join(missing) or 'none'}"
+        + (f" | found in bin={','.join(found_in_bin)}" if found_in_bin else ""),
+        f"C++ SDK bin={bin_status}, API DLL markers={','.join(bin_dlls[:3]) or 'none'} "
+        f"({len(bin_dlls)}) | examples={project_status} | sample .lib={','.join(hint_names[:4]) or 'none'} "
+        f"({len(hints)})",
+    ]
+
+
+def _status_enum_value(enum_type, status):
+    members = getattr(enum_type, "__members__", {})
+    return next((name for name, member in members.items()
+                 if getattr(member, "value", member) == status), "unknown")
 
 
 def check_p01(options):
@@ -397,13 +495,11 @@ def check_p01(options):
         f"{label}={'缺失' if symbol in missing else '存在'}" for label, symbol in capability_symbols
     ))
     evidence.append(_trim_inventory(api))
-    try:
-        invalid_license = api.AlStatusCode.InvalidLicense
-    except AttributeError:
-        pass
-    else:
-        evidence.append(f"运行时状态 InvalidLicense={getattr(invalid_license, 'value', invalid_license)}")
-    evidence.append(_sdk_inventory(root))
+    status_enum = getattr(api, "AlStatusCode", None)
+    invalid_license = getattr(status_enum, "InvalidLicense", None)
+    invalid_license_value = getattr(invalid_license, "value", invalid_license)
+    evidence.append(f"运行时状态 InvalidLicense={invalid_license_value}，31={_status_enum_value(status_enum, 31)}")
+    evidence.extend(_sdk_inventory(root))
     if missing:
         evidence.append("缺失 " + "、".join(missing[:8]))
     if changed:

@@ -28,6 +28,8 @@ def pages(record):
         f"Target: Alias AutoStudio 2027.1 | runtime: {record['runtime']}",
         f"OS: {record['os']} | RAM: {record['ram']}",
     ]
+    if "input_note" in record:
+        header.append(record["input_note"])
     rows = []
     detail = []
     more = []
