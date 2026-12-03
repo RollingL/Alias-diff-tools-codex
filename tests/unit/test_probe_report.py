@@ -6,7 +6,7 @@ import unittest
 
 PROBES = Path(__file__).resolve().parents[2] / "probes"
 sys.path.insert(0, str(PROBES))
-from amd_probe import _atomic_write, _json_write, _manual_vred, _redact, _stage_wire, main
+from amd_probe import _atomic_write, _json_write, _manual_vred, _redact, _report, _stage_wire, main
 from probe_report import MAX_BYTES, MAX_LINES, pages
 
 
@@ -33,11 +33,15 @@ class ProbeReportTest(unittest.TestCase):
         for index in range(1, 16):
             self.assertIn(f"P{index:02} WARN", text)
         self.assertIn("VRED check", text)
-        self.assertIn("--part 2", text)
+        self.assertIn("probe_report_part2.txt", text)
         for page in rendered:
             self.assertLessEqual(len(page), MAX_BYTES)
             self.assertLessEqual(len(page.decode("utf-8").splitlines()), MAX_LINES)
         self.assertIn("15.19", b"\n".join(rendered).decode("utf-8"))
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            _report(out, 1, record(checks, ["VRED check"]))
+            self.assertEqual((out / "probe_report_part2.txt").read_bytes(), rendered[1])
 
     def test_reports_only_nonempty_vred_probe_artifacts(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -52,8 +56,15 @@ class ProbeReportTest(unittest.TestCase):
             })
             (p15 / "p15-diagnostic-colors.wire").touch()
             (p15 / "other.wire").write_bytes(b"unrelated")
-            manual = _manual_vred(run, {"P09": "FAIL", "P15": "WARN"})
+            (run / "P18").mkdir()
+            (run / "P19").mkdir()
+            (run / "P18/p18-real-subdiv.wire").write_bytes(b"subdiv")
+            (run / "P19/p19-real-trimmed.wire").write_bytes(b"trimmed")
+            manual = _manual_vred(run, {"P09": "FAIL", "P15": "WARN", "P18": "WARN", "P19": "FAIL"})
             self.assertIn(str(Path("runs/M0b/P09/p09-real-subtree.wire")), manual)
+            self.assertTrue(any("p18-real-subdiv.wire" in line and "部分" in line for line in manual))
+            self.assertTrue(any("Subdiv 外观" in line for line in manual))
+            self.assertFalse(any("p19-real-trimmed.wire" in line for line in manual))
             self.assertFalse(any("p09-pruned.wire" in line for line in manual))
             self.assertFalse(any("p15-diagnostic-colors.wire" in line for line in manual))
             self.assertFalse(any("other.wire" in line for line in manual))

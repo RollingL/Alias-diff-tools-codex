@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "probes"))
 import amd_probe
+import probe_native_sdk
 import probe_runtime
 import probe_scene
 
@@ -70,6 +71,47 @@ class ProbeProcessTest(unittest.TestCase):
         self.assertEqual(outcome["status"], "PASS")
         initialize.assert_called_once()
         self.assertIs(check.call_args.args[0], fake_api)
+
+    def test_native_sdk_worker_does_not_initialize_the_python_api(self):
+        with (
+            patch.object(probe_runtime, "load_api", side_effect=AssertionError("P16 acquired the Python API")),
+            patch.object(probe_native_sdk, "check_p16", return_value=("WARN", ["result"])) as native,
+        ):
+            outcome = self.run_check("P16")
+        self.assertEqual(outcome, {"status": "WARN", "lines": ["result"]})
+        self.assertEqual(native.call_args.args[0].real_wire, Path(self.config["real_wire"]))
+
+    def test_native_trim_result_requires_complete_curve_reads_in_the_sample(self):
+        for code, response, expected in (
+            (0, "P16_COUNTS 11 2 2 2 5 5 0\n", "PASS"),
+            (0, "P16_COUNTS 11 2 2 2 5 4 0\n", "WARN"),
+            (4, "P16_STAGE initialize 10\n", "WARN"),
+            (1, "P16_COUNTS 11 2 2 2 5 5 0\n", "WARN"),
+        ):
+            with self.subTest(code=code, response=response):
+                self.assertEqual(probe_native_sdk._runtime_outcome(code, response)[0], expected)
+
+    def test_subdiv_coordinator_store_and_reload_are_isolated(self):
+        Path(self.config["real_wire"]).write_bytes(b"original")
+        signature = {
+            "core": {"cage face topology": "original"}, "kinds": {"SubdivNode": 1},
+            "vertices": 8, "faces": 6, "creases": 3, "limit_gap": "unavailable",
+        }
+        with (
+            patch.object(probe_runtime, "load_api", side_effect=AssertionError("coordinator acquired Alias")),
+            patch.object(amd_probe, "_run_job", side_effect=[
+                {"value": {"expected": signature, "depth": 2}},
+                {"value": {**signature, "core": {"cage face topology": "changed"}}},
+            ]) as jobs,
+        ):
+            outcome = self.run_check("P18")
+        self.assertEqual(outcome["status"], "FAIL")
+        self.assertIn("cage face topology", outcome["lines"][0])
+        stored, reloaded = [call.args[1] for call in jobs.call_args_list]
+        self.assertEqual(stored["reader"], "subdiv_store_real")
+        self.assertFalse(Path(stored["wire"]).exists())
+        self.assertEqual(reloaded["reader"], "subdiv_read_reopened")
+        self.assertEqual(Path(reloaded["wire"]).name, "p18-real-subdiv.wire")
 
     def test_scene_worker_retries_only_license_rejection(self):
         with (

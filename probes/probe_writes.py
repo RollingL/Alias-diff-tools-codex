@@ -9,13 +9,14 @@ from collections import Counter
 from probe_runtime import require_success
 from probe_scene import _layer_comparison, _type_label, retrieve, store, subdiv_geometry, surface_data, walk
 from probe_texture import inspect_textures
-from setup_geometry import read_surface
+from setup_geometry import TRIM_SAMPLE_FRACTIONS, _parameter_axes, read_surface, sample_parameters
 
 
 SYNTHETIC_PRUNED_WIRE = "p09-synthetic-pruned.wire"
 SYNTHETIC_SUBTREE_WIRE = "p09-synthetic-subtree.wire"
 REAL_SUBTREE_WIRE = "p09-real-subtree.wire"
 REAL_MERGED_WIRE = "p09-real-merged.wire"
+TRIMMED_WIRE = "p19-real-trimmed.wire"
 _SPLIT_WIRES = ("p09-split-first.wire", "p09-split-second.wire")
 P09_ARTIFACTS = "p09-artifacts.json"
 COLOR_WIRE = "p15-diagnostic-colors.wire"
@@ -306,6 +307,77 @@ def verify_store_real_subtree(api, work=None):
     return {"skip": "No history-free NURBS leaf was available for the real subtree store."}
 
 
+def _trim_occupancy(api, surface):
+    if not surface.trimmed():
+        return {"trimmed": False}
+    try:
+        axes = _parameter_axes(read_surface(api, surface))
+        points = [bool(surface.is_point_active(u, v))
+                  for _, _, u, v in sample_parameters(axes, TRIM_SAMPLE_FRACTIONS)]
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        return {"trimmed": True, "gap": type(exc).__name__}
+    return {"trimmed": True, "domain": [list(axis.domain) for axis in axes], "points": points}
+
+
+def verify_store_trimmed_leaf(api, work=None):
+    measured = 0
+    selected = None
+    for key, node in _history_free_surfaces(api):
+        surface = _surface(api, node)
+        if not surface.trimmed():
+            continue
+        occupancy = _trim_occupancy(api, surface)
+        measured += 1
+        points = occupancy.get("points", [])
+        if selected is None or (points and "points" not in selected[2]):
+            selected = (key, node, occupancy)
+        if any(points) and not all(points):
+            selected = (key, node, occupancy)
+            break
+        if measured == 12:
+            break
+    if selected is None:
+        return {"skip": "No history-free trimmed NURBS leaf in the real model."}
+    key, node, occupancy = selected
+    return {**_store_leaf(api, key, node, work / TRIMMED_WIRE, verify_textures=True),
+            "occupancy": occupancy}
+
+
+def verify_reloaded_trimmed_leaf(api, work=None):
+    surfaces = [_surface(api, node) for _, node in walk(api) if node.type() == api.AlObjectType.SurfaceNodeType]
+    return {"subtree": _subtree_signature(api),
+            "occupancy": _trim_occupancy(api, surfaces[0]) if len(surfaces) == 1 else {}}
+
+
+def _compare_trim_occupancy(before, after):
+    if not after.get("trimmed"):
+        return "FAIL", "Reload lost the single trimmed surface."
+    if "points" not in before or "points" not in after:
+        return "WARN", f"Native UV occupancy unverified ({before.get('gap') or after.get('gap')})."
+    if before["domain"] != after["domain"]:
+        return "FAIL", "Reload changed the sampled UV domain."
+    changed = sum(a != b for a, b in zip(before["points"], after["points"], strict=True))
+    active, total = sum(before["points"]), len(before["points"])
+    if changed:
+        return "FAIL", f"Reload changed {changed}/{total} native UV occupancy samples."
+    return "WARN", (f"Native UV occupancy agrees at {total} points ({active} active, "
+                    f"{total - active} inactive). Exact trim loops remain unverified.")
+
+
+def check_p19(api, options, work):
+    stored = options.call_scene(options.real_wire, "verify_store_trimmed_leaf", work=work)
+    if "skip" in stored:
+        return "WARN", [stored["skip"]]
+    if "store_error" in stored:
+        return "FAIL", ["Trimmed leaf store failed: " + stored["store_error"]]
+    reopened = options.call_scene(work / TRIMMED_WIRE, "verify_reloaded_trimmed_leaf")
+    subtree, detail = _subtree_phase(stored["expected"], reopened["subtree"])
+    occupancy, summary = _compare_trim_occupancy(stored["occupancy"], reopened["occupancy"])
+    if subtree == "FAIL":
+        return "FAIL", ["Trimmed leaf reload changed the subtree.", summary, *detail]
+    return occupancy, [summary, *detail]
+
+
 def verify_store_real_split(api, work=None):
     first_by_parent = {}
     for key, node in _history_free_surfaces(api):
@@ -458,10 +530,9 @@ def check_p09(api, options, work):
         source_copy = work / "p09-input-copy.wire"
         try:
             shutil.copyfile(options.real_wire, source_copy)
-            real = run_case("real subtree", source_copy, "verify_store_real_subtree", REAL_SUBTREE_WIRE)
-            if real != "FAIL":
-                status, details = _check_real_merge(options, source_copy, work, artifacts)
-                outcomes.append(("real merge", status, details))
+            run_case("real subtree", source_copy, "verify_store_real_subtree", REAL_SUBTREE_WIRE)
+            status, details = _check_real_merge(options, source_copy, work, artifacts)
+            outcomes.append(("real merge", status, details))
         except Exception as exc:
             outcomes.append(("real subtree", "FAIL", [f"{type(exc).__name__}: {exc}"]))
         finally:

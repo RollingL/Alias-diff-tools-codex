@@ -23,15 +23,16 @@ from probe_report import pages, ram_label
 
 
 HERE = Path(__file__).resolve().parent
-CHECKS = tuple(f"P{number:02}" for number in range(1, 16))
-REAL_CHECKS = {"P04", "P05", "P06", "P07", "P08"}
-SOURCE_CHECKS = REAL_CHECKS | {"P09", "P10", "P13", "P14"}
-COORDINATOR_CHECKS = {"P07", "P08", "P09", "P10", "P11", "P14", "P15"}
+CHECKS = tuple(f"P{number:02}" for number in range(1, 20))
+REAL_CHECKS = {"P04", "P05", "P06", "P07", "P08", "P17", "P18", "P19"}
+SOURCE_CHECKS = REAL_CHECKS | {"P09", "P10", "P13", "P14", "P16"}
+COORDINATOR_CHECKS = {"P07", "P08", "P09", "P10", "P11", "P14", "P15", "P18", "P19"}
 CONFIG_KEYS = ("alias_dir", "product_key", "product_version", "license_type")
 SCENE_MODULES = {
     "P03": "geometry", "P04": "scene", "P05": "geometry", "P06": "scene",
     "P07": "scene", "P08": "scene", "P09": "writes", "P10": "writes",
     "P11": "writes", "P13": "geometry", "P14": "scene", "P15": "writes",
+    "P17": "periodic", "P18": "subdiv", "P19": "writes",
 }
 
 
@@ -130,6 +131,10 @@ def _worker(file):
                 value = probe_scene.roundtrip_store(api, work)
             elif reader == "symmetry_signature":
                 value = probe_scene.symmetry_signature(api)
+            elif reader in ("subdiv_store_real", "subdiv_read_reopened"):
+                import probe_subdiv_export
+
+                value = getattr(probe_subdiv_export, reader)(api, work=work)
             else:
                 if not reader.startswith("verify_"):
                     raise ValueError(f"Unknown scene reader: {reader}")
@@ -141,6 +146,10 @@ def _worker(file):
                 status, lines = check_p01(options)
             elif check == "P02":
                 status, lines = check_p02(options)
+            elif check == "P16":
+                from probe_native_sdk import check_p16
+
+                status, lines = check_p16(options, Path(request["work"]))
             else:
                 api = None
                 if check in COORDINATOR_CHECKS:
@@ -158,6 +167,10 @@ def _worker(file):
                     import setup_geometry as checks
                 elif SCENE_MODULES[check] == "scene":
                     import probe_scene as checks
+                elif SCENE_MODULES[check] == "periodic":
+                    import probe_periodic as checks
+                elif SCENE_MODULES[check] == "subdiv":
+                    import probe_subdiv_export as checks
                 else:
                     import probe_writes as checks
                 status, lines = getattr(checks, f"check_{check.lower()}")(
@@ -181,7 +194,7 @@ def _check(check, config, run, timeout):
         return {"id": check, "status": "WARN", "lines": ["Skipped: no real .wire supplied."]}
     work = run / check
     work.mkdir()
-    timeout = min(timeout, {"P01": 60, "P02": 120}.get(check, timeout))
+    timeout = min(timeout, {"P01": 60, "P02": 120, "P16": 120}.get(check, timeout))
     try:
         outcome = _run_job(run / "workers", {
             "kind": "check", "check": check, "config": config, "work": str(work),
@@ -195,42 +208,59 @@ def _check(check, config, run, timeout):
 
 
 def _manual_vred(run, results):
+    from probe_subdiv_export import SUBDIV_WIRE
+    from probe_writes import REAL_MERGED_WIRE, REAL_SUBTREE_WIRE, SYNTHETIC_PRUNED_WIRE, SYNTHETIC_SUBTREE_WIRE, TRIMMED_WIRE
+
     files = []
+    synthetic = []
     p09 = run / "P09"
     try:
         outcomes = _json_read(p09 / "p09-artifacts.json") if "P09" in results else {}
     except (OSError, ValueError):
         outcomes = {}
     if isinstance(outcomes, dict):
-        for name in ("p09-real-merged.wire", "p09-real-subtree.wire", "p09-synthetic-pruned.wire",
-                     "p09-synthetic-subtree.wire"):
+        for name in (REAL_MERGED_WIRE, REAL_SUBTREE_WIRE, SYNTHETIC_PRUNED_WIRE, SYNTHETIC_SUBTREE_WIRE):
             artifact = p09 / name
             status = outcomes.get(name)
             if status in ("PASS", "WARN") and artifact.is_file() and artifact.stat().st_size:
-                files.append((artifact, status))
+                destination = synthetic if name in (SYNTHETIC_PRUNED_WIRE, SYNTHETIC_SUBTREE_WIRE) else files
+                destination.append((artifact, status))
+    for check, name in (("P18", SUBDIV_WIRE), ("P19", TRIMMED_WIRE)):
+        artifact = run / check / name
+        status = results.get(check)
+        if status in ("PASS", "WARN") and artifact.is_file() and artifact.stat().st_size:
+            files.append((artifact, status))
+    if not files:
+        files.extend(synthetic[:1])
     color = run / "P15" / "p15-diagnostic-colors.wire"
     if results.get("P15") == "PASS" and color.is_file() and color.stat().st_size:
         files.append((color, "PASS"))
     if not files:
-        return ["VRED 2027.1 (manual): no P09/P15 artifact passed or partially passed OpenModel checks."]
-    return [
-        "VRED 2027.1 (manual; paths relative to probe_out; record each file)",
-        *(f"{item.relative_to(run.parent.parent)}"
-          + (" [OpenModel verification partial]" if status == "WARN" else "")
-          for item, status in files),
-        "Open/import: ____  Tree/transform: ____  Layers/materials: ____",
-        "Diagnostic color or unexpected change: ____",
-    ]
+        return ["VRED 2027.1 (manual): no artifact passed or partially passed OpenModel checks."]
+    lines = ["VRED 2027.1 (manual; paths relative to probe_out)"]
+    for item, status in files:
+        note = " [部分通过 OpenModel 核对]" if status == "WARN" else ""
+        checks = "导入 __ / 结构与变换 __ / 图层材质与纹理 __"
+        if item == color:
+            checks += " / 两种诊断色 __"
+        elif item.name == SUBDIV_WIRE:
+            checks += " / Subdiv 外观 __"
+        elif item.name == TRIMMED_WIRE:
+            checks += " / 裁剪边与孔洞 __"
+        lines.extend([f"{item.relative_to(run.parent.parent)}{note}", checks])
+    return lines
 
 
 def _report(out, part, record=None):
     rendered = pages(record if record is not None else _json_read(out / "latest_report.json"))
     if part > len(rendered):
         raise ValueError(f"Only {len(rendered)} report part(s) are available.")
-    name = "probe_report.txt" if part == 1 else f"probe_report_part{part}.txt"
-    report = out / name
-    _atomic_write(report, rendered[part - 1])
-    print(f"Report saved: {report}", flush=True)
+    parts = range(1, len(rendered) + 1) if record is not None and part == 1 else (part,)
+    for index in parts:
+        name = "probe_report.txt" if index == 1 else f"probe_report_part{index}.txt"
+        report = out / name
+        _atomic_write(report, rendered[index - 1])
+        print(f"Report saved: {report}", flush=True)
 
 
 def _redact(lines, real_wire):

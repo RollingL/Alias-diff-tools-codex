@@ -44,7 +44,7 @@ def pages(record):
             (detail if index < 9 else more).append(line)
     manual = record.get("manual", [])
     first = header + [""] + rows + [""] + manual
-    tail_room = "More details available with --part 2. Full logs are stored locally."
+    tail_room = "Continued in probe_report_part2.txt. Full logs are stored locally."
     result = [first]
     for ordinal, entry in enumerate(detail + more):
         # Keep each warning or failure to ten lines on part one.
@@ -54,7 +54,7 @@ def pages(record):
             result.append(header + [f"Part {len(result) + 1}", ""])
         result[-1].append(entry)
     for index, lines in enumerate(result[:-1]):
-        lines.append(f"Continued with --part {index + 2}. Full logs are stored locally.")
+        lines.append(f"Continued in probe_report_part{index + 2}.txt. Full logs are stored locally.")
     for lines in result:
         if not _fits(lines):
             raise ValueError("probe report exceeds its UTF-8 budget")

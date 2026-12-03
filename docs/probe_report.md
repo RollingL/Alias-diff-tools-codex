@@ -17,3 +17,14 @@
 | U16（着色） | 两种诊断色经另存和重载保留，图层和材质一致。VRED 的显示效果待人工检查。 |
 
 r3 确认 Alias 安装包含四个裁剪头文件、OpenModel 示例、`libalias_api.lib` 和 `libalias_api.dll`。文档列出的 `libapi_memory.lib` 和 `libapi_image.lib` 在标准 `lib` 目录未找到。r4 盘点标准路径下现有的 VS 2022 x64 构建工具和 Windows SDK。C++ 裁剪读取尚未完成链接或运行验证。 [Autodesk Windows API 构建要求](https://help.autodesk.com/view/ALIAS/2027/ENU/?guid=GUID-23493C94-FB0B-49F4-A415-527107646DD5)
+
+## M0b-r5 合并验证
+
+| 检查 | 待部署机确认 |
+| --- | --- |
+| P09 | 分别核对真实单子树和两份同父子树的合并，记录结构、几何和纹理归属。 |
+| P10、P15 | 复测历史样本和诊断色文件。VRED 检查候选文件的导入、结构、材质和显示。 |
+| P16 | 使用本机已安装的工具编译及链接独立 OpenModel C++ 程序，再尝试读取真实裁剪区域、边界、UV 控制点和节点向量。报告记录覆盖数量和失败阶段。 |
+| P17 | 扫描真实 Periodic NURBS 的 U、V 形式，抽样对照原生求值和接缝。真实模型缺少 Periodic 时，尝试合成样本。 |
+| P18 | 另存并重载一个真实 Subdiv 子树，比较控制笼、拓扑、折痕、祖先结构和抽样材质。 |
+| P19 | 另存并重载一个真实裁剪曲面子树，比较结构、材质和采样的 UV 有效区域。该项的 Python 路径仍缺少裁剪环数据。 |
