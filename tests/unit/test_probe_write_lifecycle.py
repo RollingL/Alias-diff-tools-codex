@@ -21,6 +21,17 @@ def scene_signature(*, order="ordered", tree="tree", transforms="transforms", la
     }
 
 
+def subtree_signature(*, core=None, texture_digest="texture", count=1, unreferenced=0, complete=True):
+    return {
+        "core": core or scene_signature(), "texture_nodes": count,
+        "textures": {
+            "complete": complete, "digest": texture_digest if complete else None, "referenced": 1,
+            "unreferenced": unreferenced if complete else None,
+            "reason": None if complete else "AlTexture.texture_node: AttributeError",
+        },
+    }
+
+
 class ProbeWriteLifecycleTest(unittest.TestCase):
     def setUp(self):
         scratch = TemporaryDirectory()
@@ -29,21 +40,24 @@ class ProbeWriteLifecycleTest(unittest.TestCase):
         self.work = self.root / "work"
         self.work.mkdir()
 
-    def test_p09_copies_the_source_and_separates_pruning_from_reloading(self):
+    def test_p09_uses_a_copy_for_both_native_subtree_checks(self):
         source = self.root / "real.wire"
         source.write_bytes(b"original")
         copied = self.work / "p09-input-copy.wire"
         calls = []
         fingerprint = scene_signature()
+        subtree = subtree_signature()
 
         def call_scene(path, reader, *, work=None):
             calls.append((path, reader, work))
-            if reader == "verify_prune_real":
+            if reader in ("verify_store_real_subtree", "verify_store_real_split"):
                 self.assertEqual(path, copied)
                 self.assertEqual(path.read_bytes(), b"original")
-                path.write_bytes(b"modified copy")
+                return {"expected": subtree, "verify_textures": True}
             if reader == "verify_pruned_scene":
                 return fingerprint
+            if reader in ("verify_reloaded_subtree", "verify_merge_real_split"):
+                return subtree
             return {"expected": fingerprint, "memory": fingerprint, "stored": fingerprint, "deleted": 1}
 
         options = SimpleNamespace(real_wire=source, call_scene=call_scene)
@@ -53,13 +67,17 @@ class ProbeWriteLifecycleTest(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b"original")
         self.assertFalse(copied.exists())
         self.assertEqual(json.loads((self.work / writes.P09_ARTIFACTS).read_text(encoding="utf-8")), {
-            writes.SYNTHETIC_PRUNED_WIRE: "PASS", writes.PRUNED_WIRE: "PASS",
+            writes.SYNTHETIC_PRUNED_WIRE: "PASS", writes.REAL_SUBTREE_WIRE: "PASS",
+            writes.REAL_MERGED_WIRE: "PASS",
         })
         self.assertEqual(calls, [
             (None, "verify_prune_synthetic", self.work),
             (self.work / writes.SYNTHETIC_PRUNED_WIRE, "verify_pruned_scene", None),
-            (copied, "verify_prune_real", self.work),
-            (self.work / writes.PRUNED_WIRE, "verify_pruned_scene", None),
+            (copied, "verify_store_real_subtree", self.work),
+            (self.work / writes.REAL_SUBTREE_WIRE, "verify_reloaded_subtree", None),
+            (copied, "verify_store_real_split", self.work),
+            (self.work / writes._SPLIT_WIRES[0], "verify_merge_real_split", self.work),
+            (self.work / writes.REAL_MERGED_WIRE, "verify_reloaded_subtree", None),
         ])
 
     def test_reordering_does_not_hide_an_attribute_or_geometry_change(self):
@@ -85,7 +103,7 @@ class ProbeWriteLifecycleTest(unittest.TestCase):
         artifacts = {}
 
         status, details = writes._compare_pruned(
-            options, self.work, writes.PRUNED_WIRE, {
+            options, self.work, writes.SYNTHETIC_PRUNED_WIRE, {
                 "expected": expected, "memory": memory, "stored": stored, "deleted": 1,
             }, artifacts,
         )
@@ -95,34 +113,63 @@ class ProbeWriteLifecycleTest(unittest.TestCase):
         self.assertIn("after store PASS", details[2])
         self.assertIn("reload FAIL", details[3])
         self.assertIn("layers", details[3])
-        self.assertEqual(artifacts, {writes.PRUNED_WIRE: "FAIL"})
+        self.assertEqual(artifacts, {writes.SYNTHETIC_PRUNED_WIRE: "FAIL"})
 
-    def test_failed_real_prune_verifies_a_real_subtree_independently(self):
+    def test_invalid_real_subtree_is_not_used_for_merge(self):
         source = self.root / "model.wire"
         source.write_bytes(b"original")
         checks = []
-        expected = scene_signature()
+        expected = subtree_signature(count=0)
+        synthetic = scene_signature()
 
         def call_scene(path, reader, *, work=None):
             checks.append((path, reader))
             if reader == "verify_pruned_scene":
-                if path.name == writes.PRUNED_WIRE:
-                    return scene_signature(tree="different tree")
-                return expected
+                return synthetic
+            if reader == "verify_reloaded_subtree":
+                return subtree_signature(core=scene_signature(tree="changed geometry tree"))
             if reader == "verify_store_real_subtree":
                 self.assertNotEqual(path, source)
                 self.assertEqual(path.read_bytes(), b"original")
-                return {"expected": expected}
-            return {"expected": expected, "memory": expected, "stored": expected, "deleted": 1}
+                return {"expected": expected, "verify_textures": True}
+            return {"expected": synthetic, "memory": synthetic, "stored": synthetic, "deleted": 1}
 
         status, lines = writes.check_p09(None, SimpleNamespace(real_wire=source, call_scene=call_scene), self.work)
         self.assertEqual(status, "FAIL")
-        self.assertIn("real subtree fallback PASS", lines[0])
-        self.assertEqual(checks[-1], (self.work / writes.REAL_SUBTREE_WIRE, "verify_pruned_scene"))
+        self.assertIn("real subtree FAIL", lines[0])
+        self.assertEqual(checks[-1], (self.work / writes.REAL_SUBTREE_WIRE, "verify_reloaded_subtree"))
         self.assertEqual(json.loads((self.work / writes.P09_ARTIFACTS).read_text(encoding="utf-8")), {
-            writes.SYNTHETIC_PRUNED_WIRE: "PASS", writes.PRUNED_WIRE: "FAIL", writes.REAL_SUBTREE_WIRE: "PASS",
+            writes.SYNTHETIC_PRUNED_WIRE: "PASS", writes.REAL_SUBTREE_WIRE: "FAIL",
         })
         self.assertEqual(source.read_bytes(), b"original")
+
+    def test_only_linked_and_unchanged_texture_resources_pass(self):
+        expected = subtree_signature(count=0)
+        status, lines = writes._subtree_phase(expected, subtree_signature())
+        self.assertEqual(status, "PASS")
+        self.assertIn("DAG 1", lines[1])
+        self.assertIn("bindings match", lines[1])
+        self.assertEqual(writes._subtree_phase(expected, subtree_signature(unreferenced=1))[0], "FAIL")
+        self.assertEqual(writes._subtree_phase(expected, subtree_signature(texture_digest="changed"))[0], "FAIL")
+        self.assertEqual(writes._subtree_phase(expected, subtree_signature(complete=False))[0], "WARN")
+
+    def test_merge_rejects_extra_groups_even_when_texture_binding_matches(self):
+        expected = subtree_signature(count=0)
+        duplicate_groups = scene_signature(tree="tree with extra groups")
+        duplicate_groups["kinds"]["GroupNodeType"] += 3
+        duplicate_groups["total"] += 3
+        actual = subtree_signature(core=duplicate_groups)
+
+        def call_scene(path, reader, *, work=None):
+            return {"expected": expected} if reader == "verify_store_real_split" else actual
+
+        artifacts = {}
+        status, lines = writes._check_real_merge(
+            SimpleNamespace(call_scene=call_scene), self.root / "model.wire", self.work, artifacts,
+        )
+        self.assertEqual(status, "FAIL")
+        self.assertEqual(artifacts, {writes.REAL_MERGED_WIRE: "FAIL"})
+        self.assertIn("GroupNodeType 1/4", lines[0])
 
     def test_p10_uses_separate_history_probes_without_a_live_coordinator(self):
         source = self.root / "real.wire"

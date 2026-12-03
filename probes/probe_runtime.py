@@ -464,6 +464,24 @@ def _sdk_inventory(root):
     ]
 
 
+def _windows_toolchain_inventory(program_files, program_files_x86):
+    visual_studio = program_files / "Microsoft Visual Studio/2022"
+    toolsets = sorted({
+        path.parents[3].name for path in visual_studio.glob("*/VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe")
+        if path.is_file() and path.with_name("link.exe").is_file()
+        and (path.parents[6] / "Auxiliary/Build/vcvars64.bat").is_file()
+    })
+    kits = program_files_x86 / "Windows Kits/10/Lib"
+    kit_versions = sorted({
+        path.name for path in kits.glob("*")
+        if (path / "um/x64/kernel32.lib").is_file() and (path / "ucrt/x64/ucrt.lib").is_file()
+    })
+    vswhere = program_files_x86 / "Microsoft Visual Studio/Installer/vswhere.exe"
+    return (f"Build tools (default install paths): VS 2022 x64={','.join(toolsets[-3:]) or 'none'} | "
+            f"Windows SDK x64={','.join(kit_versions[-3:]) or 'none'} | "
+            f"vswhere={'present' if vswhere.is_file() else 'missing'}")
+
+
 def _status_enum_value(enum_type, status):
     members = getattr(enum_type, "__members__", {})
     return next((name for name, member in members.items()
@@ -500,6 +518,10 @@ def check_p01(options):
     invalid_license_value = getattr(invalid_license, "value", invalid_license)
     evidence.append(f"运行时状态 InvalidLicense={invalid_license_value}，31={_status_enum_value(status_enum, 31)}")
     evidence.extend(_sdk_inventory(root))
+    evidence.append(_windows_toolchain_inventory(
+        Path(os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles", r"C:\Program Files")),
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+    ))
     if missing:
         evidence.append("缺失 " + "、".join(missing[:8]))
     if changed:

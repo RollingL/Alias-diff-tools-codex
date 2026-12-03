@@ -202,7 +202,7 @@ def _manual_vred(run, results):
     except (OSError, ValueError):
         outcomes = {}
     if isinstance(outcomes, dict):
-        for name in ("p09-pruned.wire", "p09-real-subtree.wire", "p09-synthetic-pruned.wire",
+        for name in ("p09-real-merged.wire", "p09-real-subtree.wire", "p09-synthetic-pruned.wire",
                      "p09-synthetic-subtree.wire"):
             artifact = p09 / name
             status = outcomes.get(name)

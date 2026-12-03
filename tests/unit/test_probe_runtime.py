@@ -62,6 +62,25 @@ class ProbeRuntimeTest(unittest.TestCase):
         self.assertIn("sample .lib=libapi_memory.lib,other.lib", projects)
         self.assertNotIn("vendor-only", projects)
 
+    def test_toolchain_inventory_checks_installed_x64_link_inputs(self):
+        program_files, x86 = self.root / "Program Files", self.root / "Program Files (x86)"
+        vc = program_files / "Microsoft Visual Studio/2022/BuildTools/VC"
+        native = vc / "Tools/MSVC/14.38.33130/bin/Hostx64/x64"
+        native.mkdir(parents=True)
+        (native / "cl.exe").touch()
+        (native / "link.exe").touch()
+        setup = vc / "Auxiliary/Build/vcvars64.bat"
+        setup.parent.mkdir(parents=True)
+        setup.touch()
+        kit = x86 / "Windows Kits/10/Lib/10.0.22621.0"
+        for filename in ("um/x64/kernel32.lib", "ucrt/x64/ucrt.lib"):
+            library = kit / filename
+            library.parent.mkdir(parents=True)
+            library.touch()
+        output = runtime._windows_toolchain_inventory(program_files, x86)
+        self.assertIn("VS 2022 x64=14.38.33130", output)
+        self.assertIn("Windows SDK x64=10.0.22621.0", output)
+
     def test_reads_license_example_without_executing_it(self):
         self.example.write_text(
             'raise RuntimeError("Example must not run")\n'

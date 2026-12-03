@@ -17,5 +17,5 @@ $out = Join-Path $PSScriptRoot 'probe_out'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw 'amd_probe.exe is missing. Extract the complete ZIP before running the probe.'
 }
-& $exe --real-wire $model --out $out
+& $exe --real-wire $model --out $out --checks P01 P02 P09 P12 P15
 exit $LASTEXITCODE

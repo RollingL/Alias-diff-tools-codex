@@ -7,14 +7,16 @@ import shutil
 from collections import Counter
 
 from probe_runtime import require_success
-from probe_scene import _layer_comparison, _type_label, store, subdiv_geometry, surface_data, walk
+from probe_scene import _layer_comparison, _type_label, retrieve, store, subdiv_geometry, surface_data, walk
+from probe_texture import inspect_textures
 from setup_geometry import read_surface
 
 
-PRUNED_WIRE = "p09-pruned.wire"
 SYNTHETIC_PRUNED_WIRE = "p09-synthetic-pruned.wire"
 SYNTHETIC_SUBTREE_WIRE = "p09-synthetic-subtree.wire"
 REAL_SUBTREE_WIRE = "p09-real-subtree.wire"
+REAL_MERGED_WIRE = "p09-real-merged.wire"
+_SPLIT_WIRES = ("p09-split-first.wire", "p09-split-second.wire")
 P09_ARTIFACTS = "p09-artifacts.json"
 COLOR_WIRE = "p15-diagnostic-colors.wire"
 _COLORS = {"ProbeGreen": (28, 181, 95, 255), "ProbeOrange": (238, 119, 22, 255)}
@@ -128,7 +130,7 @@ def _cv_sample(api, node):
     return [data.points, data.degrees, data.forms, data.multiplicities, data.real_knots, trimmed], trimmed
 
 
-def _snapshot(api, omitted=(), included=None):
+def _snapshot(api, omitted=(), included=None, *, omit_textures=False):
     # Keys index the traversal under test. Names and kind identify the content across traversals.
     paths = {(): ()}
     tree = []
@@ -146,6 +148,8 @@ def _snapshot(api, omitted=(), included=None):
             continue
         kind = node.type()
         label = "SubdivNode" if subdiv_geometry(api, node, kind) is not None else _type_label(kind)
+        if omit_textures and label == "TextureNodeType":
+            continue
         identity = _digest([path, label])
         tree.append(identity)
         identity_counts[identity] += 1
@@ -207,6 +211,31 @@ def verify_pruned_scene(api, work=None):
     return _snapshot(api)
 
 
+def _subtree_signature(api, included=None):
+    core = _snapshot(api, included=included, omit_textures=True)
+    surfaces = []
+    texture_nodes = []
+    paths = {(): ()}
+    for key, node in walk(api):
+        path = paths[key[:-1]] + (node.name,)
+        paths[key] = path
+        label = _type_label(node.type())
+        if included is None and label == "TextureNodeType":
+            texture_nodes.append(node)
+        if label == "SurfaceNodeType" and (included is None or key in included):
+            surfaces.append((_digest(path).hex(), _surface(api, node)))
+    textures = inspect_textures(surfaces, texture_nodes, lambda node: _transforms(api, node))
+    return {"core": core, "texture_nodes": len(texture_nodes), "textures": textures}
+
+
+def verify_reloaded_subtree(api, work=None):
+    return _subtree_signature(api)
+
+
+def _subtree_keys(*keys):
+    return {key[:depth] for key in keys for depth in range(1, len(key) + 1)}
+
+
 def _store_file(api, output, node=None):
     if node is None:
         store(api, output)
@@ -233,19 +262,6 @@ def _prune(api, removals, output):
     return result
 
 
-def verify_prune_real(api, work=None):
-    removals = []
-    for key, node in walk(api):
-        surface = _surface(api, node)
-        if surface is not None and not surface.is_construction_history_resulting_surface():
-            removals.append((key, node))
-        if len(removals) == 3:
-            break
-    if not removals:
-        return {"deleted": 0}
-    return _prune(api, removals, work / PRUNED_WIRE)
-
-
 def verify_prune_synthetic(api, work=None):
     _, discard = _prune_fixture(api)
     removals = [(key, node) for key, node in walk(api) if node == discard]
@@ -260,10 +276,10 @@ def verify_store_synthetic_subtree(api, work=None):
     return _store_leaf(api, key, keep, work / SYNTHETIC_SUBTREE_WIRE)
 
 
-def _store_leaf(api, key, node, output):
-    included = {key[:depth] for depth in range(1, len(key) + 1)}
-    expected = _snapshot(api, included=included)
-    result = {"expected": expected}
+def _store_leaf(api, key, node, output, *, verify_textures=False):
+    included = _subtree_keys(key)
+    expected = (_subtree_signature(api, included) if verify_textures else _snapshot(api, included=included))
+    result = {"expected": expected, "verify_textures": verify_textures}
     try:
         _store_file(api, output, node)
     except Exception as exc:
@@ -271,19 +287,71 @@ def _store_leaf(api, key, node, output):
     return result
 
 
-def verify_store_real_subtree(api, work=None):
-    root_leaf = None
+def _history_free_surfaces(api):
     for key, node in walk(api):
         surface = _surface(api, node)
-        if surface is None or surface.is_construction_history_resulting_surface():
-            continue
+        if surface is not None and not surface.is_construction_history_resulting_surface():
+            yield key, node
+
+
+def verify_store_real_subtree(api, work=None):
+    root_leaf = None
+    for key, node in _history_free_surfaces(api):
         if len(key) > 1:
-            return _store_leaf(api, key, node, work / REAL_SUBTREE_WIRE)
+            return _store_leaf(api, key, node, work / REAL_SUBTREE_WIRE, verify_textures=True)
         if root_leaf is None:
             root_leaf = (key, node)
     if root_leaf is not None:
-        return _store_leaf(api, *root_leaf, work / REAL_SUBTREE_WIRE)
+        return _store_leaf(api, *root_leaf, work / REAL_SUBTREE_WIRE, verify_textures=True)
     return {"skip": "No history-free NURBS leaf was available for the real subtree store."}
+
+
+def verify_store_real_split(api, work=None):
+    first_by_parent = {}
+    for key, node in _history_free_surfaces(api):
+        if len(key) < 2:
+            continue
+        previous = first_by_parent.setdefault(key[:-1], (key, node))
+        if previous[0] == key:
+            continue
+        first_key, first_node = previous
+        if first_node.name == node.name:
+            continue
+        expected = _subtree_signature(api, _subtree_keys(first_key, key))
+        for filename, leaf in zip(_SPLIT_WIRES, (first_node, node), strict=True):
+            _store_file(api, work / filename, leaf)
+        return {"expected": expected}
+    return {"skip": "No two history-free sibling surfaces were available."}
+
+
+def verify_merge_real_split(api, work=None):
+    retrieve(api, work / _SPLIT_WIRES[1])
+    combined = _subtree_signature(api)
+    _store_file(api, work / REAL_MERGED_WIRE)
+    return combined
+
+
+def _subtree_phase(before, after):
+    status, core_detail = _phase(before["core"], after["core"])
+    old, new = before["textures"], after["textures"]
+    resources = after["texture_nodes"]
+    if new["unreferenced"]:
+        texture_status = "FAIL"
+        texture_detail = f"{new['unreferenced']} texture DAG node(s) lack a retained shader reference"
+    elif not old["complete"] or not new["complete"]:
+        texture_status = "WARN"
+        texture_detail = f"ownership/parameters unverified ({old.get('reason') or new.get('reason') or 'binding incomplete'})"
+    elif old["digest"] != new["digest"]:
+        texture_status = "FAIL"
+        texture_detail = "shader texture bindings or parameters changed"
+    elif resources != new["referenced"]:
+        texture_status = "WARN"
+        texture_detail = "bindings match, but the DAG count differs from the associated texture count"
+    else:
+        texture_status = "PASS"
+        texture_detail = f"bindings match; {new['referenced']} referenced texture node(s)"
+    final = max((status, texture_status), key=("PASS", "WARN", "FAIL").index)
+    return final, [f"core {status}: {core_detail}", f"textures {texture_status}: DAG {resources}, {texture_detail}"]
 
 
 def _phase(before, after):
@@ -331,6 +399,17 @@ def _compare_pruned(options, work, name, result, artifacts):
         return "WARN", [result["skip"]]
     if result.get("deleted") == 0:
         return "WARN", ["No history-free NURBS surface was available to remove."]
+    if result.get("verify_textures"):
+        if "store_error" in result:
+            return "FAIL", ["store failed: " + result["store_error"]]
+        try:
+            restored = options.call_scene(work / name, "verify_reloaded_subtree")
+        except Exception as exc:
+            artifacts[name] = "FAIL"
+            return "FAIL", [f"reload failed: {type(exc).__name__}: {exc}"]
+        status, details = _subtree_phase(result["expected"], restored)
+        artifacts[name] = status
+        return status, details
     previous = result["expected"]
     measured = f"removed={result['deleted']}" if "deleted" in result else "single leaf + ancestors"
     outcomes = []
@@ -364,27 +443,29 @@ def check_p09(api, options, work):
     artifacts = {}
 
     def run_case(label, source, reader, name):
-        source_copy = work / "p09-input-copy.wire" if source is not None else None
         try:
-            if source_copy is not None:
-                shutil.copyfile(source, source_copy)
-            result = options.call_scene(source_copy, reader, work=work)
+            result = options.call_scene(source, reader, work=work)
             status, detail = _compare_pruned(options, work, name, result, artifacts)
         except Exception as exc:
             status, detail = "FAIL", [f"{type(exc).__name__}: {exc}"]
-        finally:
-            if source_copy is not None:
-                source_copy.unlink(missing_ok=True)
         outcomes.append((label, status, detail))
         return status
 
     synthetic = run_case("synthetic", None, "verify_prune_synthetic", SYNTHETIC_PRUNED_WIRE)
     if options.real_wire is None:
-        outcomes.append(("real copy", "WARN", ["Real-file pruning awaits --real-wire."]))
+        outcomes.append(("real subtree", "WARN", ["Real subtree store awaits --real-wire."]))
     else:
-        real = run_case("real copy", options.real_wire, "verify_prune_real", PRUNED_WIRE)
-        if real != "PASS":
-            run_case("real subtree fallback", options.real_wire, "verify_store_real_subtree", REAL_SUBTREE_WIRE)
+        source_copy = work / "p09-input-copy.wire"
+        try:
+            shutil.copyfile(options.real_wire, source_copy)
+            real = run_case("real subtree", source_copy, "verify_store_real_subtree", REAL_SUBTREE_WIRE)
+            if real != "FAIL":
+                status, details = _check_real_merge(options, source_copy, work, artifacts)
+                outcomes.append(("real merge", status, details))
+        except Exception as exc:
+            outcomes.append(("real subtree", "FAIL", [f"{type(exc).__name__}: {exc}"]))
+        finally:
+            source_copy.unlink(missing_ok=True)
     if synthetic != "PASS":
         run_case("synthetic subtree fallback", None, "verify_store_synthetic_subtree", SYNTHETIC_SUBTREE_WIRE)
     (work / P09_ARTIFACTS).write_text(json.dumps(artifacts, indent=2) + "\n", encoding="utf-8")
@@ -393,6 +474,23 @@ def check_p09(api, options, work):
     priority = sorted(outcomes, key=lambda item: not item[0].startswith("real"))
     details = [f"{label}: {line}" for label, _, lines in priority for line in lines]
     return status, [summary, *details]
+
+
+def _check_real_merge(options, source, work, artifacts):
+    try:
+        split = options.call_scene(source, "verify_store_real_split", work=work)
+        if "skip" in split:
+            return "WARN", [split["skip"]]
+        combined = options.call_scene(work / _SPLIT_WIRES[0], "verify_merge_real_split", work=work)
+        memory_status, memory = _subtree_phase(split["expected"], combined)
+        reloaded = options.call_scene(work / REAL_MERGED_WIRE, "verify_reloaded_subtree")
+        reload_status, reload = _subtree_phase(split["expected"], reloaded)
+    except Exception as exc:
+        return "FAIL", [f"{type(exc).__name__}: {exc}"]
+    status = max((memory_status, reload_status), key=("PASS", "WARN", "FAIL").index)
+    artifacts[REAL_MERGED_WIRE] = status
+    return status, [f"union in memory {memory_status}: {memory[0]}",
+                    f"union after reload {reload_status}: {reload[0]}", reload[1]]
 
 
 def _combined(outcomes):
