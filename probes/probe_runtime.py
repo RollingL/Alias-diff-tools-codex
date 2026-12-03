@@ -167,11 +167,11 @@ def initialize(api, options):
         status = api.initialize_universe()
     except (AttributeError, TypeError, RuntimeError, ValueError) as exc:
         raise RuntimeError(f"{details}。{exc}") from exc
-    if status == api.AlStatusCode.InvalidLicense:
+    if status == api.AlStatusCode.Success:
+        return [details, f"initialize_universe 返回 {status!r}"]
+    if hasattr(api.AlStatusCode, "InvalidLicense") and status == api.AlStatusCode.InvalidLicense:
         raise LicenseRejected(f"{details}。initialize_universe 返回 InvalidLicense ({status!r})")
-    if status != api.AlStatusCode.Success:
-        raise RuntimeError(f"{details}。initialize_universe 返回 {status!r}")
-    return [details, f"initialize_universe 返回 {status!r}"]
+    raise RuntimeError(f"{details}。initialize_universe 返回 {status!r}")
 
 
 def check_p02(options):

@@ -78,6 +78,15 @@ class ProbeRuntimeTest(unittest.TestCase):
         annotation = "typing.Annotated[list[typing.Annotated[list[float], 'FixedSize(4)']], 'FixedSize(4)']"
         self.assertEqual(runtime._annotation(ast.parse(annotation, mode="eval").body), "list[list[float]]")
 
+    def test_success_does_not_require_a_license_error_enum(self):
+        api = SimpleNamespace(
+            __file__=self.module,
+            AlStatusCode=SimpleNamespace(Success=0),
+            set_license_information=lambda key, version: None,
+            initialize_universe=lambda: 0,
+        )
+        self.assertIn("返回 0", runtime.initialize(api, options())[1])
+
     def test_audit_reads_docstrings_and_stubs_for_all_overloads(self):
         class FakeSurface:
             def u_degree(self):
